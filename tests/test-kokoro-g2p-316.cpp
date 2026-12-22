@@ -83,6 +83,48 @@ TEST_CASE("decimals, separators, ordinals, signs and units", "[unit][kokoro][g2p
     // …and the postfix form every European locale writes.
     REQUIRE(expand("50\u20ac") == "fifty euros");
     REQUIRE(expand("50 \u20ac") == "fifty euros");
+    REQUIRE(expand("+15%") == "plus fifteen percent");
+}
+
+TEST_CASE("clock times, ISO dates, ranges, fractions and currency decimals", "[unit][kokoro][g2p]") {
+    // Clock times and time ranges.
+    REQUIRE(expand("2:30 PM") == "two thirty PM");
+    REQUIRE(expand("3:00 PM") == "three PM");
+    REQUIRE(expand("3:00") == "three o'clock");
+    REQUIRE(expand("14:00") == "fourteen hundred");
+    REQUIRE(expand("08:05") == "eight oh five");
+    REQUIRE(expand("3:00-5:30 PM") == "three to five thirty PM");
+    REQUIRE(expand("08:05\xe2\x80\x93" "09:00 AM") == "eight oh five to nine AM");
+
+    // ISO dates (must not be split as ranges).
+    REQUIRE(expand("2026-12-22") == "December twenty second twenty twenty six");
+    REQUIRE(expand("1984-01-03") == "January third nineteen eighty four");
+
+    // Numeric and currency ranges.
+    REQUIRE(expand("15-20 minutes") == "fifteen to twenty minutes");
+    REQUIRE(expand("15\xe2\x80\x93" "20%") == "fifteen to twenty percent");
+    REQUIRE(expand("$10-$20") == "ten dollars to twenty dollars");
+    REQUIRE(expand("3-day") == "three-day");
+
+    // Common fractions.
+    REQUIRE(expand("1/2") == "one half");
+    REQUIRE(expand("3/2") == "three halves");
+    REQUIRE(expand("1/3") == "one third");
+    REQUIRE(expand("2/3") == "two thirds");
+    REQUIRE(expand("1/4") == "one quarter");
+    REQUIRE(expand("3/4") == "three quarters");
+    REQUIRE(expand("5/8") == "five eighths");
+
+    // Idiomatic two-decimal currency amounts.
+    REQUIRE(expand("$19.99") == "nineteen dollars and ninety nine cents");
+    REQUIRE(expand("$1.01") == "one dollar and one cent");
+    REQUIRE(expand("$0.50") == "fifty cents");
+    REQUIRE(expand("$0.01") == "one cent");
+    REQUIRE(expand("$20.00") == "twenty dollars");
+    REQUIRE(expand("-$2.50") == "minus two dollars and fifty cents");
+    REQUIRE(expand("\u20ac19.99") == "nineteen euros and ninety nine cents");
+    REQUIRE(expand("\u00a34.50") == "four pounds and fifty pence");
+    REQUIRE(expand("\u00a30.01") == "one penny");
 }
 
 TEST_CASE("alphanumeric tokens are left for the existing rules", "[unit][kokoro][g2p]") {

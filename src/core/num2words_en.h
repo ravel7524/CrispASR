@@ -155,6 +155,71 @@ inline std::string digits_each(const std::string& s) {
     return out;
 }
 
+inline const char* const kMonths[13] = {"",     "January", "February",  "March",   "April",    "May",      "June",
+                                        "July", "August",  "September", "October", "November", "December"};
+
+inline int parse_uint(const std::string& s, size_t pos, size_t len) {
+    int v = 0;
+    for (size_t k = 0; k < len; ++k)
+        v = v * 10 + (s[pos + k] - '0');
+    return v;
+}
+
+inline size_t match_range_dash(const std::string& text, size_t i) {
+    const size_t n = text.size();
+    size_t dlen = 0;
+    if (i < n && text[i] == '-') {
+        dlen = 1;
+    } else if (i + 2 < n && (unsigned char)text[i] == 0xE2 && (unsigned char)text[i + 1] == 0x80 &&
+               (unsigned char)text[i + 2] == 0x93) {
+        dlen = 3;
+    }
+    if (dlen == 0)
+        return 0;
+    const size_t next = i + dlen;
+    if (next < n && is_digit(text[next]))
+        return dlen;
+    size_t sym_len = 0;
+    if (core_currency::at_postfix(text, next, sym_len) != core_currency::sym::none && next + sym_len < n &&
+        is_digit(text[next + sym_len]))
+        return dlen;
+    return 0;
+}
+
+inline bool followed_by_ampm(const std::string& text, size_t i) {
+    const size_t n = text.size();
+    while (i < n && text[i] == ' ')
+        ++i;
+    if (i + 2 <= n) {
+        const char a = (char)std::tolower((unsigned char)text[i]);
+        const char b = (char)std::tolower((unsigned char)text[i + 1]);
+        if ((a == 'a' || a == 'p') && b == 'm' && (i + 2 == n || !std::isalnum((unsigned char)text[i + 2])))
+            return true;
+    }
+    if (i + 4 <= n) {
+        const char a = (char)std::tolower((unsigned char)text[i]);
+        const char c = (char)std::tolower((unsigned char)text[i + 2]);
+        if ((a == 'a' || a == 'p') && text[i + 1] == '.' && c == 'm' && text[i + 3] == '.' &&
+            (i + 4 == n || !std::isalnum((unsigned char)text[i + 4])))
+            return true;
+    }
+    return false;
+}
+
+inline bool followed_by_time_range(const std::string& text, size_t i) {
+    const size_t dlen = match_range_dash(text, i);
+    if (dlen == 0)
+        return false;
+    size_t p = i + dlen;
+    const size_t n = text.size();
+    size_t h = 0;
+    while (p < n && is_digit(text[p]) && h < 3) {
+        ++p;
+        ++h;
+    }
+    return h >= 1 && h <= 2 && p + 3 <= n && text[p] == ':' && is_digit(text[p + 1]) && is_digit(text[p + 2]);
+}
+
 } // namespace detail
 
 // Currency unit as it is SPOKEN, after the amount.
@@ -200,6 +265,93 @@ inline std::string expand(const std::string& text) {
         }
 
         const size_t start = i;
+
+        // 1. ISO date YYYY-MM-DD (checked before ranges so '-' is not read as "to").
+        if (i + 10 <= n && is_digit(text[i]) && is_digit(text[i + 1]) && is_digit(text[i + 2]) &&
+            is_digit(text[i + 3]) && text[i + 4] == '-' && is_digit(text[i + 5]) && is_digit(text[i + 6]) &&
+            text[i + 7] == '-' && is_digit(text[i + 8]) && is_digit(text[i + 9]) &&
+            (i + 10 == n || (!is_digit(text[i + 10]) && text[i + 10] != '-'))) {
+            const int yr = detail::parse_uint(text, i, 4);
+            const int mo = detail::parse_uint(text, i + 5, 2);
+            const int dy = detail::parse_uint(text, i + 8, 2);
+            if (yr >= 1000 && yr <= 2999 && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
+                detail::append_word(out, std::string(detail::kMonths[mo]) + " " + ordinal(dy) + " " + four_digit(yr));
+                i += 10;
+                continue;
+            }
+        }
+
+        // 2. Clock time H(H):MM (e.g. "2:30 PM", "08:05", "3:00-5:30 PM").
+        if (start == 0 || text[start - 1] != ':') {
+            size_t p = i;
+            while (p < n && is_digit(text[p]) && p - i < 3)
+                ++p;
+            const size_t hlen = p - i;
+            if (hlen >= 1 && hlen <= 2 && p + 3 <= n && text[p] == ':' && is_digit(text[p + 1]) &&
+                is_digit(text[p + 2]) && (p + 3 == n || (!is_digit(text[p + 3]) && text[p + 3] != ':'))) {
+                const int hr = detail::parse_uint(text, i, hlen);
+                const int mn = detail::parse_uint(text, p + 1, 2);
+                if (hr >= 0 && hr <= 23 && mn >= 0 && mn <= 59) {
+                    i = p + 3;
+                    std::string words;
+                    if (mn == 0) {
+                        if (detail::followed_by_ampm(text, i) || detail::followed_by_time_range(text, i))
+                            words = cardinal(hr);
+                        else if (hr == 0)
+                            words = "zero hundred";
+                        else if (hr <= 12)
+                            words = cardinal(hr) + " o'clock";
+                        else
+                            words = cardinal(hr) + " hundred";
+                    } else if (mn < 10) {
+                        words = cardinal(hr) + " oh " + cardinal(mn);
+                    } else {
+                        words = cardinal(hr) + " " + cardinal(mn);
+                    }
+                    detail::append_word(out, words);
+                    if (const size_t dlen = detail::match_range_dash(text, i); dlen > 0) {
+                        out += " to";
+                        i += dlen;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // 3. Common fractions N/D (e.g. "1/2" -> "one half", "3/4" -> "three quarters").
+        if (start == 0 || (text[start - 1] != '/' && text[start - 1] != '.' && text[start - 1] != ',' &&
+                           text[start - 1] != ':')) {
+            size_t p = i;
+            while (p < n && is_digit(text[p]) && p - i < 3)
+                ++p;
+            const size_t nlen = p - i;
+            if (nlen >= 1 && nlen <= 2 && p + 1 < n && text[p] == '/' && is_digit(text[p + 1])) {
+                size_t dp = p + 1;
+                while (dp < n && is_digit(text[dp]) && dp - (p + 1) < 3)
+                    ++dp;
+                const size_t dlen = dp - (p + 1);
+                const bool clean_end = (dp == n) || (!std::isalnum((unsigned char)text[dp]) && text[dp] != '/' &&
+                                                     text[dp] != '.' && text[dp] != ',' && text[dp] != ':');
+                if (dlen >= 1 && dlen <= 2 && clean_end) {
+                    const int num = detail::parse_uint(text, i, nlen);
+                    const int den = detail::parse_uint(text, p + 1, dlen);
+                    if (num >= 1 && num <= 99 && den >= 2 && den <= 16) {
+                        std::string words;
+                        if (den == 2) {
+                            words = (num == 1) ? "one half" : cardinal(num) + " halves";
+                        } else if (den == 4) {
+                            words = (num == 1) ? "one quarter" : cardinal(num) + " quarters";
+                        } else {
+                            words = cardinal(num) + " " + ordinal(den) + (num > 1 ? "s" : "");
+                        }
+                        detail::append_word(out, words);
+                        i = dp;
+                        continue;
+                    }
+                }
+            }
+        }
+
         std::string int_part;
         while (i < n && (is_digit(text[i]) || (text[i] == ',' && i + 1 < n && is_digit(text[i + 1])))) {
             if (text[i] != ',')
@@ -233,18 +385,6 @@ inline std::string expand(const std::string& text) {
         for (char c : int_part)
             value = value * 10 + (c - '0');
 
-        // A leading '-' immediately before the digits is a minus sign, but only
-        // when it is not hyphenating a word ("state-of-the-art 5" vs "-5").
-        bool negative = false;
-        if (start > 0 && text[start - 1] == '-') {
-            const bool prev_is_word = start >= 2 && (std::isalnum((unsigned char)text[start - 2]));
-            if (!prev_is_word) {
-                negative = true;
-                if (!out.empty() && out.back() == '-')
-                    out.pop_back();
-            }
-        }
-
         std::string words;
         if (is_ordinal) {
             words = ordinal(value);
@@ -255,22 +395,17 @@ inline std::string expand(const std::string& text) {
         } else {
             words = cardinal(value);
         }
-        if (negative)
-            words = "minus " + words;
 
-        // Trailing unit symbols.
+        // Trailing '%' or prefix/postfix currency unit (take currency prefix before
+        // checking sign so "-$2.50" and "+$5" work alongside "-5" and "+15%").
+        bool is_percent = false;
+        core_currency::sym cs = core_currency::sym::none;
         if (i < n && text[i] == '%') {
-            words += " percent";
+            is_percent = true;
             i++;
-        }
-        // #316: the currency UNIT, which vanishes exactly like a digit does —
-        // it is in no dictionary and no letter-to-sound rule. This used to
-        // handle a leading `$` only, so "€50" and "£50" lost their unit and
-        // "50$" lost it in the postfix form every European locale writes.
-        {
-            const bool one = (value == 1 && frac_part.empty());
+        } else {
             size_t sym_len = 0;
-            core_currency::sym cs = core_currency::at_postfix(text, i, sym_len);
+            cs = core_currency::at_postfix(text, i, sym_len);
             if (cs == core_currency::sym::none && i + 1 < n && text[i] == ' ')
                 cs = core_currency::at_postfix(text, i + 1, sym_len);
             if (cs != core_currency::sym::none) {
@@ -278,12 +413,54 @@ inline std::string expand(const std::string& text) {
             } else {
                 cs = core_currency::take_prefix(out);
             }
-            const std::string unit = currency_word(cs, one);
-            if (!unit.empty())
-                words += " " + unit;
+        }
+
+        bool negative = false;
+        bool positive = false;
+        if (!out.empty() && (out.back() == '-' || out.back() == '+')) {
+            const bool prev_is_word = out.size() >= 2 && std::isalnum((unsigned char)out[out.size() - 2]);
+            if (!prev_is_word) {
+                negative = (out.back() == '-');
+                positive = (out.back() == '+');
+                out.pop_back();
+            }
+        }
+        const std::string sign_prefix = negative ? "minus " : (positive ? "plus " : "");
+
+        if (is_percent) {
+            words = sign_prefix + words + " percent";
+        } else {
+            const std::string unit = currency_word(cs, value == 1 && frac_part.empty());
+            if (!unit.empty()) {
+                if (frac_part.size() == 2 && cs != core_currency::sym::jpy) {
+                    const int cents = detail::parse_uint(frac_part, 0, 2);
+                    const char* sub = (cs == core_currency::sym::gbp) ? (cents == 1 ? "penny" : "pence")
+                                                                      : (cents == 1 ? "cent" : "cents");
+                    if (value == 0 && cents > 0) {
+                        words = sign_prefix + cardinal(cents) + " " + sub;
+                    } else if (cents == 0) {
+                        words = sign_prefix + cardinal(value) + " " + currency_word(cs, value == 1);
+                    } else {
+                        words = sign_prefix + cardinal(value) + " " + currency_word(cs, value == 1) + " and " +
+                                cardinal(cents) + " " + sub;
+                    }
+                } else {
+                    words = sign_prefix + words + " " + unit;
+                }
+            } else {
+                words = sign_prefix + words;
+            }
         }
 
         detail::append_word(out, words);
+
+        // Numeric / currency ranges ("15-20", "15–20", "$10-$20", "10-20%").
+        if (!is_ordinal) {
+            if (const size_t dlen = detail::match_range_dash(text, i); dlen > 0) {
+                out += " to";
+                i += dlen;
+            }
+        }
     }
     return out;
 }
