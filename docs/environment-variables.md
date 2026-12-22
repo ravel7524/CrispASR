@@ -1809,6 +1809,8 @@ end-to-end cosine cannot do.
 
 ### Zonos
 
+- `CRISPASR_ZAC_STRICT_F32` — ZONOS3 codec on Vulkan: `1` forces `GGML_PREC_F32`
+  again, which is slower because it rules out the KHR_coopmat kernels. Default off.
 - `CRISPASR_ZONOS_CPP_DUMP_DIR`
 - `CRISPASR_ZONOS_DECODE_CHUNK`
 - `CRISPASR_ZONOS_DECODE_CTX`

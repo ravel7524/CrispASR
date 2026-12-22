@@ -58,7 +58,8 @@ struct zac_model {
     std::array<std::vector<float>, 2> window;                                          // periodic Hann, [n_fft[i]]
     std::array<std::shared_ptr<const pocketfft::detail::pocketfft_r<float>>, 2> irfft; // shared by clones
     int rs_orig = 736, rs_new = 735, rs_width = 17;
-    std::vector<float> rs_kernel; // host [rs_new][2*rs_width + rs_orig]
+    std::vector<float> rs_kernel;          // host [rs_new][2*rs_width + rs_orig]
+    std::vector<int> rs_row_lo, rs_row_hi; // non-zero tap bounds [lo, hi) per output row
     // Host copies of res.bias (the residual out_proj biases summed, [latent]) and of the per-codebook res.{i}.bias
     // ([n_codebooks - 1][latent]; empty: a GGUF without them, which cannot leave residual codebooks out).
     std::vector<float> res_bias, res_cb_bias;

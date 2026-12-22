@@ -35,6 +35,19 @@
 #endif
 
 #include <deque>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+static bool zac_strict_f32_on_gpu(const zac_model& m) {
+    if (!m.is_gpu || !m.backend)
+        return true;
+    const char* bn = ggml_backend_name(m.backend);
+    if (!bn || std::strstr(bn, "Vulkan") == nullptr)
+        return true;
+    const char* env = std::getenv("CRISPASR_ZAC_STRICT_F32");
+    return env && (env[0] == '1' || env[0] == 'y' || env[0] == 'Y');
+}
 
 ggml_tensor* zac_model::get(const std::string& n) const {
     auto it = t.find(n);
@@ -316,9 +329,25 @@ bool zac_load(zac_model& m, const char* path, bool use_gpu) {
         if (l.kind == HOST) {
             const float* hp = (const float*)(const void*)tmp.data();
             const std::string nm = name;
-            if (nm == "resample.kernel")
+            if (nm == "resample.kernel") {
                 m.rs_kernel.assign(hp, hp + n);
-            else if (nm == "head.mixer.weight")
+                const int KL = 2 * m.rs_width + m.rs_orig;
+                m.rs_row_lo.assign((size_t)m.rs_new, 0);
+                m.rs_row_hi.assign((size_t)m.rs_new, KL);
+                if (KL > 0 && (int64_t)m.rs_new * KL == n) {
+                    for (int row = 0; row < m.rs_new; ++row) {
+                        const float* rp = m.rs_kernel.data() + (size_t)row * KL;
+                        int lo = 0;
+                        while (lo < KL && rp[lo] == 0.0f)
+                            ++lo;
+                        int hi = KL;
+                        while (hi > lo && rp[hi - 1] == 0.0f)
+                            --hi;
+                        m.rs_row_lo[row] = lo;
+                        m.rs_row_hi[row] = hi;
+                    }
+                }
+            } else if (nm == "head.mixer.weight")
                 m.mixer.assign(hp, hp + n);
             else if (const int c = res_bias_index(nm); c >= 0) {
                 m.res_cb_bias.resize((size_t)(m.n_codebooks - 1) * m.latent_dim);
@@ -854,7 +883,8 @@ static ggml_tensor* moss_layer(render_ctx& rc, ggml_tensor* x, const std::string
         }
     } else if (m.use_fattn) {
         o = ggml_flash_attn_ext(ctx, qp, kw, vw, mask, 1.0f / sqrtf((float)hd), 0.0f, 0.0f);
-        ggml_prec_set_acc(o, GGML_PREC_F32);
+        if (zac_strict_f32_on_gpu(m))
+            ggml_prec_set_acc(o, GGML_PREC_F32);
         o = ggml_reshape_2d(ctx, o, d, T); // [hd, nh, T]
     } else {
         ggml_tensor* kq = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, kw, qp), mask, 1.0f / sqrtf((float)hd), 0.0f);
@@ -916,8 +946,8 @@ ggml_tensor* moss(ggml_context* ctx, ggml_cgraph* graph, const zac_model& m, ggm
 // GPU graphs take their width from a small ladder (right padding cannot affect earlier causal
 // samples) so the reused allocator sees only a few shapes. Streamed GPU output matches buffered
 // output to sub-millisample level, not bit-for-bit (reductions depend on the graph width).
-constexpr int GPU_MAX_CHUNK = 32;
-constexpr int GPU_WIDTHS[] = {4, 8, 16, 32};
+constexpr int GPU_MAX_CHUNK = 64;
+constexpr int GPU_WIDTHS[] = {4, 8, 16, 32, 64};
 constexpr int CPU_CHUNK = 64; // measured best of {32, 64, 128} on M3 (buffered RTF 0.267/0.241/0.306)
 
 static int gpu_width(int n) {
@@ -1100,13 +1130,16 @@ static void head_push(const zac_model& m, zac_stream& st, const float* y0, const
         head_init(m, st);
     const float* y[2] = {y0, y1};
     const int hop = m.head_hop;
-    std::vector<float> buf;
     for (int i = 0; i < 2; ++i) {
         const int n = m.n_fft[i], bins = n / 2 + 1;
         const float* win = m.window[i].data();
-        buf.resize((size_t)n);
+        const float inv_n = 1.0f / (float)n;
+        std::vector<float> all_buf((size_t)n_cols * (size_t)n);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n_cols >= 64)
+#endif
         for (int64_t c = 0; c < n_cols; ++c) {
-            const int64_t t = st.head_frames + c;
+            float* buf = all_buf.data() + (size_t)c * (size_t)n;
             const float* f = y[i] + (size_t)c * (n + 2);
             const float *logmag = f, *phase = f + bins;
             auto mag = [&](int k) { return expf(std::min(logmag[k], m.max_log_mag)); };
@@ -1117,12 +1150,16 @@ static void head_push(const zac_model& m, zac_stream& st, const float* y0, const
                 buf[2 * k] = a * sinf(phase[k]);
             }
             buf[n - 1] = mag(n / 2) * cosf(phase[n / 2]);
-            m.irfft[i]->exec(buf.data(), 1.0f / (float)n, false);
-            const size_t need = (size_t)(t * hop + n - st.ola_base[i]);
-            if (st.ola[i].size() < need) {
-                st.ola[i].resize(need, 0.0f);
-                st.env[i].resize(need, 0.0f);
-            }
+            m.irfft[i]->exec(buf, inv_n, false);
+        }
+        const size_t need = (size_t)((st.head_frames + n_cols - 1) * hop + n - st.ola_base[i]);
+        if (st.ola[i].size() < need) {
+            st.ola[i].resize(need, 0.0f);
+            st.env[i].resize(need, 0.0f);
+        }
+        for (int64_t c = 0; c < n_cols; ++c) {
+            const int64_t t = st.head_frames + c;
+            const float* buf = all_buf.data() + (size_t)c * (size_t)n;
             float* ola = st.ola[i].data() + (t * hop - st.ola_base[i]);
             float* env = st.env[i].data() + (t * hop - st.ola_base[i]);
             for (int j = 0; j < n; ++j) {
@@ -1263,10 +1300,14 @@ static std::shared_ptr<zac_model::zac_graph> build_decode_graph(const zac_model&
         ggml_build_forward_expand(graph, h);
     // Chunk width may select different CUDA GEMM kernels. Keep their operand/
     // accumulation precision identical for buffered and streamed rendering.
-    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
-        auto* node = ggml_graph_node(graph, i);
-        if (node->op == GGML_OP_MUL_MAT)
-            ggml_prec_set_acc(node, GGML_PREC_F32);
+    // On Vulkan, GGML_PREC_F32 rules out the KHR_coopmat FP16 kernels (codec decode ~1.3x slower on
+    // RADV RDNA 3), so it is off there. Opt back in with CRISPASR_ZAC_STRICT_F32=1.
+    if (zac_strict_f32_on_gpu(m)) {
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            auto* node = ggml_graph_node(graph, i);
+            if (node->op == GGML_OP_MUL_MAT)
+                ggml_prec_set_acc(node, GGML_PREC_F32);
+        }
     }
     g->hist_in = std::move(rc.hist_in);
     g->hist_out = std::move(rc.hist_out);
@@ -1479,28 +1520,58 @@ static bool decode_chunk(const zac_model& m, zac_stream& st, const int32_t* code
 static void resample(const zac_model& m, zac_stream& st, bool flush, std::vector<float>& audio) {
     const int O = m.rs_orig, N = m.rs_new, W = m.rs_width, KL = 2 * W + O;
     const int64_t total = flush ? ((int64_t)N * st.rs_in + O - 1) / O : -1;
-    std::vector<float> xw(KL), y(N);
-    for (;; ++st.rs_next_block) {
-        const int64_t n = st.rs_next_block, x0 = n * O - W;
-        if (flush ? n * N >= total : x0 + KL > st.rs_in)
-            break;
-        for (int k = 0; k < KL; ++k) {
-            const int64_t j = x0 + k;
-            xw[k] = (j < 0 || j >= st.rs_in) ? 0.0f : st.rs_buf[(size_t)(j - st.rs_base)];
-        }
-#if ZAC_CPU_GEMM
-        cblas_sgemv(CblasRowMajor, CblasNoTrans, N, KL, 1.0f, m.rs_kernel.data(), KL, xw.data(), 1, 0.0f, y.data(), 1);
-#else
-        for (int i = 0; i < N; ++i) {
-            const float* ki = m.rs_kernel.data() + (size_t)i * KL;
-            float acc = 0.0f;
-            for (int k = 0; k < KL; ++k)
-                acc += ki[k] * xw[k];
-            y[i] = acc;
-        }
+    const int64_t n0 = st.rs_next_block;
+    int64_t n_blocks = 0;
+    if (flush) {
+        const int64_t n_end = (total + N - 1) / N;
+        n_blocks = std::max<int64_t>(0, n_end - n0);
+    } else if (st.rs_in >= KL - W) {
+        // x0 + KL <= st.rs_in  <=>  n*O + W + O <= st.rs_in  <=>  n <= (st.rs_in - W - O) / O
+        const int64_t max_n = (st.rs_in - (KL - W)) / O;
+        if (max_n >= n0)
+            n_blocks = max_n - n0 + 1;
+    }
+    if (n_blocks > 0) {
+        const size_t o0 = audio.size();
+        const int64_t total_emit = flush ? std::max<int64_t>(0, total - n0 * N) : n_blocks * N;
+        audio.resize(o0 + (size_t)total_emit);
+        const bool have_bounds = ((int)m.rs_row_lo.size() == N && (int)m.rs_row_hi.size() == N);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n_blocks >= 8)
 #endif
-        const int64_t emit = flush ? std::min<int64_t>(N, total - n * N) : N;
-        audio.insert(audio.end(), y.begin(), y.begin() + emit);
+        for (int64_t bi = 0; bi < n_blocks; ++bi) {
+            const int64_t n = n0 + bi;
+            const int64_t x0 = n * O - W;
+            const int64_t emit = flush ? std::min<int64_t>(N, total - n * N) : N;
+            float* dst = audio.data() + o0 + (size_t)(bi * N);
+            if (x0 >= st.rs_base && x0 + KL <= st.rs_in && have_bounds) {
+                const float* xp = st.rs_buf.data() + (size_t)(x0 - st.rs_base);
+                for (int i = 0; i < (int)emit; ++i) {
+                    const float* ki = m.rs_kernel.data() + (size_t)i * KL;
+                    const int lo = m.rs_row_lo[i], hi = m.rs_row_hi[i];
+                    float acc = 0.0f;
+                    for (int k = lo; k < hi; ++k)
+                        acc += ki[k] * xp[k];
+                    dst[i] = acc;
+                }
+            } else {
+                std::vector<float> xw((size_t)KL);
+                for (int k = 0; k < KL; ++k) {
+                    const int64_t j = x0 + k;
+                    xw[k] = (j < 0 || j >= st.rs_in) ? 0.0f : st.rs_buf[(size_t)(j - st.rs_base)];
+                }
+                for (int i = 0; i < (int)emit; ++i) {
+                    const float* ki = m.rs_kernel.data() + (size_t)i * KL;
+                    const int lo = have_bounds ? m.rs_row_lo[i] : 0;
+                    const int hi = have_bounds ? m.rs_row_hi[i] : KL;
+                    float acc = 0.0f;
+                    for (int k = lo; k < hi; ++k)
+                        acc += ki[k] * xw[k];
+                    dst[i] = acc;
+                }
+            }
+        }
+        st.rs_next_block = n0 + n_blocks;
     }
     // Drop samples no future block reads.
     const int64_t keep_from = std::min(st.rs_in, std::max<int64_t>(0, st.rs_next_block * O - W));
