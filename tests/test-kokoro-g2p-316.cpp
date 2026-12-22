@@ -91,7 +91,9 @@ TEST_CASE("clock times, ISO dates, ranges, fractions and currency decimals", "[u
     REQUIRE(expand("2:30 PM") == "two thirty PM");
     REQUIRE(expand("3:00 PM") == "three PM");
     REQUIRE(expand("3:00") == "three o'clock");
-    REQUIRE(expand("14:00") == "fourteen hundred");
+    REQUIRE(expand("14:00") == "fourteen o'clock");
+    REQUIRE(expand("00:00") == "midnight");
+    REQUIRE(expand("00:30") == "zero thirty");
     REQUIRE(expand("08:05") == "eight oh five");
     REQUIRE(expand("3:00-5:30 PM") == "three to five thirty PM");
     REQUIRE(expand("08:05\xe2\x80\x93" "09:00 AM") == "eight oh five to nine AM");
@@ -133,6 +135,23 @@ TEST_CASE("clock times, ISO dates, ranges, fractions and currency decimals", "[u
     REQUIRE(expand("\u20ac19.99") == "nineteen euros and ninety nine cents");
     REQUIRE(expand("\u00a34.50") == "four pounds and fifty pence");
     REQUIRE(expand("\u00a30.01") == "one penny");
+}
+
+TEST_CASE("written-out currency reads like the symbol", "[unit][kokoro][g2p]") {
+    CHECK(expand("19.99 dollars") == "nineteen dollars and ninety nine cents");
+    CHECK(expand("12.50 euros.") == "twelve euros and fifty cents.");
+    CHECK(expand("0.50 dollars") == "fifty cents");
+    CHECK(expand("1 dollar") == "one dollar");
+    CHECK(expand("20 dollars") == "twenty dollars");
+    CHECK(expand("2.5 dollars") == "two point five dollars");
+    // "pounds" is as often a weight, and "5 dollar" is an adjective.
+    CHECK(expand("2.50 pounds of flour") == "two point five zero pounds of flour");
+    CHECK(expand("a 5 dollar bill") == "a five dollar bill");
+}
+
+TEST_CASE("fractions before punctuation", "[unit][kokoro][g2p]") {
+    CHECK(expand("only 3/4.") == "only three quarters.");
+    CHECK(expand("only 1/2, please") == "only one half, please");
 }
 
 TEST_CASE("alphanumeric tokens are left for the existing rules", "[unit][kokoro][g2p]") {

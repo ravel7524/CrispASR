@@ -273,6 +273,32 @@ inline bool is_spoken_fraction(int num, int den) {
     }
 }
 
+// Length of a written-out currency at `i` ("19.99 dollars"). "pounds" is left
+// out: it is as often a weight.
+inline size_t match_currency_name(const std::string& text, size_t i, core_currency::sym& cs) {
+    struct name {
+        const char* word;
+        size_t len;
+        core_currency::sym cs;
+    };
+    static const name names[] = {{"dollars", 7, core_currency::sym::usd}, {"euros", 5, core_currency::sym::eur}};
+    for (const name& c : names) {
+        const size_t e = i + c.len;
+        if (text.compare(i, c.len, c.word) == 0 &&
+            (e == text.size() || (!std::isalnum((unsigned char)text[e]) && (unsigned char)text[e] < 0x80))) {
+            cs = c.cs;
+            return c.len;
+        }
+    }
+    return 0;
+}
+
+// True when a '.', ',' or ':' at `i` continues a number ("1/2.5") rather than
+// ending the sentence or clause ("1/2.").
+inline bool continues_number(const std::string& text, size_t i) {
+    return i + 1 < text.size() && (text[i] == '.' || text[i] == ',' || text[i] == ':') && is_digit(text[i + 1]);
+}
+
 inline bool followed_by_ampm(const std::string& text, size_t i) {
     const size_t n = text.size();
     while (i < n && text[i] == ' ')
@@ -385,11 +411,9 @@ inline std::string expand(const std::string& text) {
                         if (detail::followed_by_ampm(text, i) || detail::followed_by_time_range(text, i))
                             words = cardinal(hr);
                         else if (hr == 0)
-                            words = "zero hundred";
-                        else if (hr <= 12)
-                            words = cardinal(hr) + " o'clock";
+                            words = "midnight";
                         else
-                            words = cardinal(hr) + " hundred";
+                            words = cardinal(hr) + " o'clock";
                     } else if (mn < 10) {
                         words = cardinal(hr) + " oh " + cardinal(mn);
                     } else {
@@ -418,7 +442,7 @@ inline std::string expand(const std::string& text) {
                     ++dp;
                 const size_t dlen = dp - (p + 1);
                 const bool clean_end = (dp == n) || (!std::isalnum((unsigned char)text[dp]) && text[dp] != '/' &&
-                                                     text[dp] != '.' && text[dp] != ',' && text[dp] != ':');
+                                                     !detail::continues_number(text, dp));
                 if (dlen >= 1 && dlen <= 2 && clean_end) {
                     const int num = detail::parse_uint(text, i, nlen);
                     const int den = detail::parse_uint(text, p + 1, dlen);
@@ -495,6 +519,8 @@ inline std::string expand(const std::string& text) {
             cs = core_currency::at_postfix(text, i, sym_len);
             if (cs == core_currency::sym::none && i + 1 < n && text[i] == ' ')
                 cs = core_currency::at_postfix(text, i + 1, sym_len);
+            if (cs == core_currency::sym::none && frac_part.size() == 2 && i + 1 < n && text[i] == ' ')
+                sym_len = detail::match_currency_name(text, i + 1, cs);
             if (cs != core_currency::sym::none) {
                 i += sym_len + (text[i] == ' ' ? 1 : 0);
             } else {
