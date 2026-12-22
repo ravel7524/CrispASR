@@ -3,6 +3,7 @@
 
 #include "mel.h"
 
+#include "fft.h"
 #include "parallel_for.h"
 #include "crispasr_env.h"
 
@@ -17,6 +18,9 @@
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
+#endif
+#if defined(__SSE2__)
+#include <emmintrin.h>
 #endif
 #if defined(__AVX__) || defined(__AVX2__)
 #include <immintrin.h>
@@ -152,257 +156,279 @@ std::vector<float> compute(const float* samples, int n_samples, const float* win
     const auto t_stft0 = std::chrono::steady_clock::now();
     bool ran_parallel = false;
 
-    std::vector<float> power((size_t)T * n_freqs, 0.0f);
-    {
-        const bool use_magnitude = (p.spec_kind == SpecKind::Magnitude);
-        auto compute_frame = [&](int t, float* fft_in, float* fft_out) {
-            const float* frame = in_ptr + (size_t)(t + t_start) * hop;
-            int n = 0;
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-            for (; n + 3 < n_fft; n += 4) {
-                float32x4_t vf = vld1q_f32(frame + n);
-                float32x4_t vw = vld1q_f32(window.data() + n);
-                vst1q_f32(fft_in + n, vmulq_f32(vf, vw));
-            }
-#elif defined(__AVX__)
-            for (; n + 7 < n_fft; n += 8) {
-                __m256 vf = _mm256_loadu_ps(frame + n);
-                __m256 vw = _mm256_loadu_ps(window.data() + n);
-                _mm256_storeu_ps(fft_in + n, _mm256_mul_ps(vf, vw));
-            }
-#endif
-            for (; n < n_fft; n++)
-                fft_in[n] = frame[n] * window[n];
-            fft(fft_in, n_fft, fft_out);
-            for (int k = 0; k < n_freqs; k++) {
-                const float re = fft_out[2 * k];
-                const float im = fft_out[2 * k + 1];
-                const float pw = re * re + im * im;
-                power[(size_t)t * n_freqs + k] = use_magnitude ? std::sqrt(pw) : pw;
-            }
-        };
-        // Threshold: below ~256 frames (≈2.5 s at 100 fps) thread-spawn overhead
-        // dominates the handful of FFTs, so stay serial regardless of the flag.
-        if (mel_parallel && T >= 256) {
-            ran_parallel = true;
-#ifdef _OPENMP
-            // Scope the thread count to this region via num_threads() rather than
-            // omp_set_num_threads() so a caller-supplied budget (p.n_threads) can't
-            // race with concurrent callers of the global OpenMP state. p.n_threads=0
-            // keeps the previous omp_get_max_threads() default.
-            const int omp_nt = p.n_threads > 0 ? p.n_threads : omp_get_max_threads();
-#pragma omp parallel num_threads(omp_nt)
-            {
-                std::vector<float> fft_in((size_t)n_fft);
-                std::vector<float> fft_out((size_t)n_fft * 2);
-#pragma omp for schedule(static)
-                for (int t = 0; t < T; t++)
-                    compute_frame(t, fft_in.data(), fft_out.data());
-            }
-#else
-            // Portable std::thread path (§305): AppleClang ships no libomp, so the
-            // OpenMP path above is compiled out on macOS — without this the STFT
-            // stayed single-threaded there. Each chunk owns its FFT scratch and
-            // frames write disjoint `power` rows → data-race free, bit-identical.
-            // The 8-thread default cap is deliberate and predates the shared
-            // helper, so it is passed in rather than left to hardware_concurrency.
-            const unsigned hw = std::thread::hardware_concurrency();
-            const int cap = p.n_threads > 0 ? p.n_threads : (int)((hw == 0) ? 1u : std::min(hw, 8u));
-            core_parallel::for_each_chunk(T, cap, [&](int t0, int t1) {
-                std::vector<float> fft_in((size_t)n_fft), fft_out((size_t)n_fft * 2);
-                for (int t = t0; t < t1; t++)
-                    compute_frame(t, fft_in.data(), fft_out.data());
-            });
-#endif
-        } else {
-            std::vector<float> fft_in((size_t)n_fft);
-            std::vector<float> fft_out((size_t)n_fft * 2);
-            for (int t = 0; t < T; t++)
-                compute_frame(t, fft_in.data(), fft_out.data());
-        }
-    }
+    const int T_final = (p.pad_to_T > 0 && p.pad_to_T > T) ? p.pad_to_T : T;
 
-    if (mel_timing) {
-        const double stft_ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_stft0).count();
-        int nthreads = 1;
-        if (ran_parallel) {
-#ifdef _OPENMP
-            nthreads = p.n_threads > 0 ? p.n_threads : omp_get_max_threads();
-#else
-            const unsigned hw = std::thread::hardware_concurrency();
-            const int cap = p.n_threads > 0 ? p.n_threads : (int)((hw == 0) ? 1u : std::min(hw, 8u));
-            nthreads = std::min(cap, T);
-#endif
-        }
-        fprintf(stderr, "core_mel: STFT %d frames (n_fft=%d) %.2f ms [%d thread(s)%s]\n", T, n_fft, stft_ms, nthreads,
-                ran_parallel ? "" : ", serial");
-    }
-
-    // -----------------------------------------------------------------
-    // 4. Mel projection: mel[t, m] = sum_k power[t, k] * fb[m, k]
-    //    (or fb[k, m] if fb_layout == FreqsMels).
-    //    Two accumulator precisions.
-    // -----------------------------------------------------------------
-    std::vector<float> mel_tn((size_t)T * nmels, 0.0f);
-
-// Independent rows preserve the original reduction order. Keep the
-// author's OpenMP path opt-in until each platform wins the full A/B.
-#ifdef _OPENMP
-    const bool projection_parallel = crispasr_env::truthy("CRISPASR_MEL_PROJECTION_PARALLEL");
-#endif
-    const auto t_projection0 = std::chrono::steady_clock::now();
-    int projection_threads = 1;
-    auto do_matmul = [&](auto acc_zero) {
-        using Acc = decltype(acc_zero);
-#ifdef _OPENMP
-        if (projection_parallel && T >= 64) {
-            const int omp_nt = p.n_threads > 0 ? p.n_threads : omp_get_max_threads();
-            projection_threads = omp_nt;
-#pragma omp parallel for num_threads(omp_nt) schedule(static)
-            for (int t = 0; t < T; t++) {
-                const float* pp = power.data() + (size_t)t * n_freqs;
-                float* mp = mel_tn.data() + (size_t)t * nmels;
-                for (int m = 0; m < nmels; m++) {
-                    Acc s = 0;
-                    if (p.fb_layout == FbLayout::MelsFreqs) {
-                        const float* fb = mel_fb + (size_t)m * n_freqs;
-                        for (int k = 0; k < n_freqs; k++)
-                            s += static_cast<Acc>(pp[k]) * static_cast<Acc>(fb[k]);
-                    } else {
-                        for (int k = 0; k < n_freqs; k++)
-                            s += static_cast<Acc>(pp[k]) * static_cast<Acc>(mel_fb[(size_t)k * nmels + m]);
-                    }
-                    mp[m] = (float)s;
-                }
-            }
-            return;
-        }
-#else
-        if (mel_parallel && T >= 64) {
-            const unsigned hw = std::thread::hardware_concurrency();
-            const int cap = p.n_threads > 0 ? p.n_threads : (int)((hw == 0) ? 1u : std::min(hw, 8u));
-            projection_threads = std::min(cap, T);
-            core_parallel::for_each_chunk(T, cap, [&](int t0, int t1) {
-                for (int t = t0; t < t1; t++) {
-                    const float* pp = power.data() + (size_t)t * n_freqs;
-                    float* mp = mel_tn.data() + (size_t)t * nmels;
-                    for (int m = 0; m < nmels; m++) {
-                        Acc s = 0;
-                        if (p.fb_layout == FbLayout::MelsFreqs) {
-                            const float* fb = mel_fb + (size_t)m * n_freqs;
-                            for (int k = 0; k < n_freqs; k++)
-                                s += static_cast<Acc>(pp[k]) * static_cast<Acc>(fb[k]);
-                        } else {
-                            for (int k = 0; k < n_freqs; k++)
-                                s += static_cast<Acc>(pp[k]) * static_cast<Acc>(mel_fb[(size_t)k * nmels + m]);
-                        }
-                        mp[m] = (float)s;
-                    }
-                }
-            });
-            return;
-        }
-#endif
-        for (int t = 0; t < T; t++) {
-            const float* pp = power.data() + (size_t)t * n_freqs;
-            float* mp = mel_tn.data() + (size_t)t * nmels;
-            for (int m = 0; m < nmels; m++) {
-                Acc s = 0;
-                if (p.fb_layout == FbLayout::MelsFreqs) {
-                    const float* fb = mel_fb + (size_t)m * n_freqs;
-                    for (int k = 0; k < n_freqs; k++) {
-                        s += static_cast<Acc>(pp[k]) * static_cast<Acc>(fb[k]);
-                    }
-                } else {
-                    for (int k = 0; k < n_freqs; k++) {
-                        s += static_cast<Acc>(pp[k]) * static_cast<Acc>(mel_fb[(size_t)k * nmels + m]);
-                    }
-                }
-                mp[m] = (float)s;
-            }
-        }
-    };
-    if (p.matmul == MatmulPrecision::Double) {
-        do_matmul(double{0});
-    } else {
-#if defined(HAVE_BLAS)
-        if (p.fb_layout == FbLayout::MelsFreqs) {
-            // mel[T, nmels] = power[T, n_freqs] × mel_fb^T[n_freqs, nmels]
-            // mel_fb is row-major (nmels, n_freqs); CblasTrans transposes for the multiply.
-            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, T, nmels, n_freqs, 1.0f, power.data(), n_freqs, mel_fb,
-                        n_freqs, 0.0f, mel_tn.data(), nmels);
-        } else {
-            // FreqsMels: mel_fb is (n_freqs, nmels); mel = power × mel_fb (no transpose).
-            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, T, nmels, n_freqs, 1.0f, power.data(), n_freqs,
-                        mel_fb, nmels, 0.0f, mel_tn.data(), nmels);
-        }
-#else
-        do_matmul(float{0.0f});
-#endif
-    }
-
-    if (mel_timing) {
-        const double ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_projection0).count();
-        fprintf(stderr, "core_mel: projection %d frames %.3f ms [%d thread(s)]\n", T, ms, projection_threads);
-    }
-
-    // -----------------------------------------------------------------
-    // 5. log with guard (no-op when log_base == None)
-    // -----------------------------------------------------------------
     auto apply_log = [&](float v) -> float {
         if (p.log_base == LogBase::None) {
-            // Skip log entirely; let the rest of the pipeline see the raw
-            // mel-projected spectrum. Used by the Resemble VoiceEncoder
-            // (mel_type='amp').
             return v;
         }
         if (p.log_guard == LogGuard::MaxClip) {
             if (v < p.log_eps)
                 v = p.log_eps;
             return (p.log_base == LogBase::Log10) ? std::log10(v) : std::log(v);
-        } else { // AddEpsilon
+        } else {
             const float vv = v + p.log_eps;
             return (p.log_base == LogBase::Log10) ? std::log10(vv) : std::log(vv);
         }
     };
-    if (p.log_base != LogBase::None) {
-        const size_t total_elements = mel_tn.size();
-        if (mel_parallel && total_elements >= 2048) {
+
+    // Scan mel_fb strictly within [0, n_freqs) to extract sparse [k_lo, k_hi) bands.
+    std::vector<int> k_lo((size_t)nmels, n_freqs);
+    std::vector<int> k_hi((size_t)nmels, 0);
+    size_t total_nnz = 0;
+    if (p.fb_layout == FbLayout::MelsFreqs) {
+        for (int m = 0; m < nmels; m++) {
+            const float* fb = mel_fb + (size_t)m * n_freqs;
+            int lo = 0;
+            while (lo < n_freqs && fb[lo] == 0.0f)
+                lo++;
+            int hi = n_freqs;
+            while (hi > lo && fb[hi - 1] == 0.0f)
+                hi--;
+            k_lo[(size_t)m] = lo;
+            k_hi[(size_t)m] = hi;
+            total_nnz += (size_t)(hi - lo);
+        }
+    } else {
+        for (int m = 0; m < nmels; m++) {
+            int lo = 0;
+            while (lo < n_freqs && mel_fb[(size_t)lo * nmels + m] == 0.0f)
+                lo++;
+            int hi = n_freqs;
+            while (hi > lo && mel_fb[(size_t)(hi - 1) * nmels + m] == 0.0f)
+                hi--;
+            k_lo[(size_t)m] = lo;
+            k_hi[(size_t)m] = hi;
+            total_nnz += (size_t)(hi - lo);
+        }
+    }
+
+    const bool use_half_r2c = (fft == core_fft::fft_radix2_wrapper);
+    const size_t fft_out_len = use_half_r2c ? (size_t)(n_fft / 2 + 1) * 2 : (size_t)n_fft * 2;
+    const bool use_magnitude = (p.spec_kind == SpecKind::Magnitude);
+
+#if defined(HAVE_BLAS)
+    const bool use_fused_sparse =
+        (p.matmul == MatmulPrecision::Double) || (total_nnz * 4 < (size_t)nmels * (size_t)n_freqs);
+#else
+    const bool use_fused_sparse = true;
+#endif
+
+    std::vector<float> mel_tn((size_t)T_final * nmels, 0.0f);
+
+    auto window_mul = [&](const float* frame, float* fft_in) {
+        int n = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        for (; n + 3 < n_fft; n += 4) {
+            float32x4_t vf = vld1q_f32(frame + n);
+            float32x4_t vw = vld1q_f32(window.data() + n);
+            vst1q_f32(fft_in + n, vmulq_f32(vf, vw));
+        }
+#elif defined(__AVX__)
+        for (; n + 7 < n_fft; n += 8) {
+            __m256 vf = _mm256_loadu_ps(frame + n);
+            __m256 vw = _mm256_loadu_ps(window.data() + n);
+            _mm256_storeu_ps(fft_in + n, _mm256_mul_ps(vf, vw));
+        }
+#elif defined(__SSE2__)
+        for (; n + 3 < n_fft; n += 4) {
+            __m128 vf = _mm_loadu_ps(frame + n);
+            __m128 vw = _mm_loadu_ps(window.data() + n);
+            _mm_storeu_ps(fft_in + n, _mm_mul_ps(vf, vw));
+        }
+#endif
+        for (; n < n_fft; n++)
+            fft_in[n] = frame[n] * window[n];
+    };
+
+    if (use_fused_sparse) {
+        // Pack contiguous sparse weights when fb_layout == FreqsMels
+        std::vector<float> fb_packed;
+        std::vector<size_t> fb_off;
+        if (p.fb_layout == FbLayout::FreqsMels) {
+            fb_off.resize((size_t)nmels);
+            fb_packed.resize(total_nnz);
+            size_t cur_off = 0;
+            for (int m = 0; m < nmels; m++) {
+                fb_off[(size_t)m] = cur_off;
+                const int lo = k_lo[(size_t)m];
+                const int hi = k_hi[(size_t)m];
+                for (int k = lo; k < hi; k++) {
+                    fb_packed[cur_off++] = mel_fb[(size_t)k * nmels + m];
+                }
+            }
+        }
+
+        const bool use_mels_freqs = (p.fb_layout == FbLayout::MelsFreqs);
+        const bool do_log = (p.log_base != LogBase::None);
+
+        auto run_fused = [&](auto acc_zero) {
+            using Acc = decltype(acc_zero);
+            auto process_range = [&](int t0, int t1) {
+                std::vector<float> fft_in((size_t)n_fft);
+                std::vector<float> fft_out(fft_out_len);
+                std::vector<float> power_row((size_t)n_freqs);
+                for (int t = t0; t < t1; t++) {
+                    const float* frame = in_ptr + (size_t)(t + t_start) * hop;
+                    window_mul(frame, fft_in.data());
+                    if (use_half_r2c) {
+                        core_fft::fft_r2c_half(fft_in.data(), n_fft, fft_out.data());
+                    } else {
+                        fft(fft_in.data(), n_fft, fft_out.data());
+                    }
+                    const float* fo = fft_out.data();
+                    float* pr = power_row.data();
+                    if (use_magnitude) {
+                        for (int k = 0; k < n_freqs; k++) {
+                            const float re = fo[2 * k];
+                            const float im = fo[2 * k + 1];
+                            pr[k] = std::sqrt(re * re + im * im);
+                        }
+                    } else {
+                        for (int k = 0; k < n_freqs; k++) {
+                            const float re = fo[2 * k];
+                            const float im = fo[2 * k + 1];
+                            pr[k] = re * re + im * im;
+                        }
+                    }
+                    float* mp = mel_tn.data() + (size_t)t * nmels;
+                    for (int m = 0; m < nmels; m++) {
+                        const int lo = k_lo[(size_t)m];
+                        const int hi = k_hi[(size_t)m];
+                        Acc s = 0;
+                        if (lo < hi) {
+                            if (use_mels_freqs) {
+                                const float* fb = mel_fb + (size_t)m * n_freqs;
+                                for (int k = lo; k < hi; k++)
+                                    s += static_cast<Acc>(pr[k]) * static_cast<Acc>(fb[k]);
+                            } else {
+                                const float* fb = fb_packed.data() + fb_off[(size_t)m];
+                                for (int k = lo; k < hi; k++)
+                                    s += static_cast<Acc>(pr[k]) * static_cast<Acc>(fb[k - lo]);
+                            }
+                        }
+                        const float v = (float)s;
+                        mp[m] = do_log ? apply_log(v) : v;
+                    }
+                }
+            };
+
+            if (mel_parallel && T >= 128) {
+                const unsigned hw = std::thread::hardware_concurrency();
+                const int cap = p.n_threads > 0 ? p.n_threads : (int)((hw == 0) ? 1u : std::min(hw, 8u));
+                ran_parallel = true;
+                core_parallel::for_each_chunk_work(T, cap, (uint64_t)n_fft * 10ULL + total_nnz * 2ULL, 65536ULL,
+                                                   process_range);
+            } else {
+                process_range(0, T);
+            }
+        };
+
+        if (p.matmul == MatmulPrecision::Double) {
+            run_fused(double{0});
+        } else {
+            run_fused(float{0.0f});
+        }
+
+        if (mel_timing) {
+            const double stft_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_stft0).count();
+            int nthreads = 1;
+            if (ran_parallel) {
+                const unsigned hw = std::thread::hardware_concurrency();
+                const int cap = p.n_threads > 0 ? p.n_threads : (int)((hw == 0) ? 1u : std::min(hw, 8u));
+                nthreads = std::min(cap, T);
+            }
+            fprintf(stderr, "core_mel: STFT %d frames (n_fft=%d) %.2f ms [%d thread(s)%s]\n", T, n_fft, stft_ms,
+                    nthreads, ran_parallel ? "" : ", serial");
+            fprintf(stderr, "core_mel: projection %d frames %.3f ms [%d thread(s)]\n", T, 0.0, nthreads);
+        }
+    } else {
+        // Dense BLAS path (only when HAVE_BLAS && MatmulPrecision::Float && filterbank >= 25% dense)
+        std::vector<float> power((size_t)T * n_freqs, 0.0f);
+        auto compute_range = [&](int t0, int t1) {
+            std::vector<float> fft_in((size_t)n_fft);
+            std::vector<float> fft_out(fft_out_len);
+            for (int t = t0; t < t1; t++) {
+                const float* frame = in_ptr + (size_t)(t + t_start) * hop;
+                window_mul(frame, fft_in.data());
+                if (use_half_r2c) {
+                    core_fft::fft_r2c_half(fft_in.data(), n_fft, fft_out.data());
+                } else {
+                    fft(fft_in.data(), n_fft, fft_out.data());
+                }
+                float* prow = power.data() + (size_t)t * n_freqs;
+                for (int k = 0; k < n_freqs; k++) {
+                    const float re = fft_out[2 * k];
+                    const float im = fft_out[2 * k + 1];
+                    const float pw = re * re + im * im;
+                    prow[k] = use_magnitude ? std::sqrt(pw) : pw;
+                }
+            }
+        };
+
+        if (mel_parallel && T >= 256) {
             const unsigned hw = std::thread::hardware_concurrency();
             const int cap = p.n_threads > 0 ? p.n_threads : (int)((hw == 0) ? 1u : std::min(hw, 8u));
-            core_parallel::for_each_chunk((int)total_elements, cap, [&](int i0, int i1) {
-                for (int i = i0; i < i1; i++) {
-                    mel_tn[(size_t)i] = apply_log(mel_tn[(size_t)i]);
-                }
-            });
+            ran_parallel = true;
+            core_parallel::for_each_chunk_work(T, cap, (uint64_t)n_fft * 10ULL, 65536ULL, compute_range);
         } else {
-            for (size_t i = 0; i < total_elements; i++) {
-                mel_tn[i] = apply_log(mel_tn[i]);
+            compute_range(0, T);
+        }
+
+        if (mel_timing) {
+            const double stft_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_stft0).count();
+            int nthreads = 1;
+            if (ran_parallel) {
+                const unsigned hw = std::thread::hardware_concurrency();
+                const int cap = p.n_threads > 0 ? p.n_threads : (int)((hw == 0) ? 1u : std::min(hw, 8u));
+                nthreads = std::min(cap, T);
+            }
+            fprintf(stderr, "core_mel: STFT %d frames (n_fft=%d) %.2f ms [%d thread(s)%s]\n", T, n_fft, stft_ms,
+                    nthreads, ran_parallel ? "" : ", serial");
+        }
+
+        const auto t_projection0 = std::chrono::steady_clock::now();
+#if defined(HAVE_BLAS)
+        if (p.fb_layout == FbLayout::MelsFreqs) {
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, T, nmels, n_freqs, 1.0f, power.data(), n_freqs, mel_fb,
+                        n_freqs, 0.0f, mel_tn.data(), nmels);
+        } else {
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, T, nmels, n_freqs, 1.0f, power.data(), n_freqs,
+                        mel_fb, nmels, 0.0f, mel_tn.data(), nmels);
+        }
+#endif
+        if (mel_timing) {
+            const double ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_projection0).count();
+            fprintf(stderr, "core_mel: projection %d frames %.3f ms [%d thread(s)]\n", T, ms, 1);
+        }
+
+        if (p.log_base != LogBase::None) {
+            const size_t n_real = (size_t)T * nmels;
+            if (mel_parallel && n_real >= 2048) {
+                const unsigned hw = std::thread::hardware_concurrency();
+                const int cap = p.n_threads > 0 ? p.n_threads : (int)((hw == 0) ? 1u : std::min(hw, 8u));
+                core_parallel::for_each_chunk_work((int)n_real, cap, 1ULL, 16384ULL, [&](int i0, int i1) {
+                    for (int i = i0; i < i1; i++) {
+                        mel_tn[(size_t)i] = apply_log(mel_tn[(size_t)i]);
+                    }
+                });
+            } else {
+                for (size_t i = 0; i < n_real; i++) {
+                    mel_tn[i] = apply_log(mel_tn[i]);
+                }
             }
         }
     }
 
     // -----------------------------------------------------------------
     // 6. Optional right-pad in LOG space with log_guard(0).
-    //    Padding here (before normalization) lets the padded frames
-    //    participate correctly in the GlobalClipMax mean/max step.
-    //    Voxtral relies on this.
     // -----------------------------------------------------------------
-    const int T_final = (p.pad_to_T > 0 && p.pad_to_T > T) ? p.pad_to_T : T;
-
     if (T_final > T) {
         const float pad_val = apply_log(0.0f);
-        std::vector<float> ext((size_t)T_final * nmels, 0.0f);
-        // Copy existing [T, n_mels] into leading [T, n_mels] slot.
-        std::memcpy(ext.data(), mel_tn.data(), (size_t)T * nmels * sizeof(float));
-        // Fill trailing frames with pad_val.
-        for (int t = T; t < T_final; t++) {
-            for (int m = 0; m < nmels; m++)
-                ext[(size_t)t * nmels + m] = pad_val;
-        }
-        mel_tn = std::move(ext);
+        std::fill(mel_tn.begin() + (size_t)T * nmels, mel_tn.end(), pad_val);
     }
     T_out = T_final;
 
@@ -411,43 +437,69 @@ std::vector<float> compute(const float* samples, int n_samples, const float* win
     // -----------------------------------------------------------------
     switch (p.norm) {
     case Normalization::PerFeatureZ: {
-        // Per-mel band z-score across time. Matches NeMo
-        // FilterbankFeatures.normalize_batch("per_feature"):
-        //   var = sum_sq / (T - 1)            # Bessel-corrected sample variance
-        //   std = sqrt(var); std = 0 if NaN   # NaN guard for T == 1
-        //   std += 1e-5                       # eps on std, OUTSIDE the sqrt
-        //   y = (x - mean) / std
-        // The placement of eps matters on low-variance mel bands
-        // (silence / high-freq during quiet speech). Adding it inside the
-        // sqrt under-amplifies those bands relative to NeMo, which can
-        // shift downstream encoder activations enough to cause TDT token
-        // deletions on conversational JA audio (issue #37).
         const int denom = (T_final > 1) ? (T_final - 1) : 1;
-        if (mel_parallel) {
-            const unsigned hw = std::thread::hardware_concurrency();
-            const int cap = p.n_threads > 0 ? p.n_threads : (int)((hw == 0) ? 1u : std::min(hw, 8u));
-            core_parallel::for_each_chunk(nmels, cap, [&](int m0, int m1) {
-                for (int m = m0; m < m1; m++) {
-                    double sum = 0.0, sq = 0.0;
-                    for (int t = 0; t < T_final; t++)
-                        sum += mel_tn[(size_t)t * nmels + m];
-                    const double mean = sum / T_final;
-                    for (int t = 0; t < T_final; t++) {
-                        const double d = mel_tn[(size_t)t * nmels + m] - mean;
-                        sq += d * d;
+        auto norm_range = [&](int m0, int m1) {
+            int m = m0;
+            // Contiguous 8-band strip tiling: streams mel_tn sequentially across t
+            // while keeping strictly ascending t double accumulation (0-bit parity).
+            for (; m + 7 < m1; m += 8) {
+                double sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                for (int t = 0; t < T_final; t++) {
+                    const float* row = mel_tn.data() + (size_t)t * nmels + m;
+                    for (int k = 0; k < 8; k++)
+                        sum[k] += (double)row[k];
+                }
+                double mean[8];
+                for (int k = 0; k < 8; k++)
+                    mean[k] = sum[k] / T_final;
+
+                double sq[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                for (int t = 0; t < T_final; t++) {
+                    const float* row = mel_tn.data() + (size_t)t * nmels + m;
+                    for (int k = 0; k < 8; k++) {
+                        const double d = (double)row[k] - mean[k];
+                        sq[k] += d * d;
                     }
-                    float std_val = std::sqrt((float)(sq / denom));
+                }
+
+                float inv_std[8];
+                for (int k = 0; k < 8; k++) {
+                    float std_val = std::sqrt((float)(sq[k] / denom));
                     if (!(std_val == std_val))
                         std_val = 0.0f;
                     std_val += 1e-5f;
-                    const float inv_std = 1.0f / std_val;
-                    for (int t = 0; t < T_final; t++) {
-                        mel_tn[(size_t)t * nmels + m] = (float)(mel_tn[(size_t)t * nmels + m] - mean) * inv_std;
-                    }
+                    inv_std[k] = 1.0f / std_val;
                 }
-            });
-        } else {
-            for (int m = 0; m < nmels; m++) {
+
+#if defined(__SSE2__)
+                const __m128d vm0 = _mm_loadu_pd(mean + 0);
+                const __m128d vm1 = _mm_loadu_pd(mean + 2);
+                const __m128d vm2 = _mm_loadu_pd(mean + 4);
+                const __m128d vm3 = _mm_loadu_pd(mean + 6);
+                const __m128 vi0 = _mm_loadu_ps(inv_std + 0);
+                const __m128 vi1 = _mm_loadu_ps(inv_std + 4);
+                for (int t = 0; t < T_final; t++) {
+                    float* row = mel_tn.data() + (size_t)t * nmels + m;
+                    __m128 x0 = _mm_loadu_ps(row + 0);
+                    __m128 x1 = _mm_loadu_ps(row + 4);
+                    __m128d d0 = _mm_sub_pd(_mm_cvtps_pd(x0), vm0);
+                    __m128d d1 = _mm_sub_pd(_mm_cvtps_pd(_mm_movehl_ps(x0, x0)), vm1);
+                    __m128d d2 = _mm_sub_pd(_mm_cvtps_pd(x1), vm2);
+                    __m128d d3 = _mm_sub_pd(_mm_cvtps_pd(_mm_movehl_ps(x1, x1)), vm3);
+                    __m128 f0 = _mm_movelh_ps(_mm_cvtpd_ps(d0), _mm_cvtpd_ps(d1));
+                    __m128 f1 = _mm_movelh_ps(_mm_cvtpd_ps(d2), _mm_cvtpd_ps(d3));
+                    _mm_storeu_ps(row + 0, _mm_mul_ps(f0, vi0));
+                    _mm_storeu_ps(row + 4, _mm_mul_ps(f1, vi1));
+                }
+#else
+                for (int t = 0; t < T_final; t++) {
+                    float* row = mel_tn.data() + (size_t)t * nmels + m;
+                    for (int k = 0; k < 8; k++)
+                        row[k] = (float)((double)row[k] - mean[k]) * inv_std[k];
+                }
+#endif
+            }
+            for (; m < m1; m++) {
                 double sum = 0.0, sq = 0.0;
                 for (int t = 0; t < T_final; t++)
                     sum += mel_tn[(size_t)t * nmels + m];
@@ -465,6 +517,14 @@ std::vector<float> compute(const float* samples, int n_samples, const float* win
                     mel_tn[(size_t)t * nmels + m] = (float)(mel_tn[(size_t)t * nmels + m] - mean) * inv_std;
                 }
             }
+        };
+
+        if (mel_parallel) {
+            const unsigned hw = std::thread::hardware_concurrency();
+            const int cap = p.n_threads > 0 ? p.n_threads : (int)((hw == 0) ? 1u : std::min(hw, 8u));
+            core_parallel::for_each_chunk_work(nmels, cap, (uint64_t)T_final * 3ULL, 16384ULL, norm_range);
+        } else {
+            norm_range(0, nmels);
         }
         break;
     }
