@@ -10,6 +10,7 @@
 #include "ggml-metal.h"
 #endif
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
@@ -43,6 +44,127 @@
 #endif
 
 namespace core_gguf {
+
+namespace {
+
+bool stream_tensors_from_file(const char* path, gguf_context* gctx, ggml_context* ctx, const char* tag,
+                              tensor_map* out_map, ggml_backend_buffer_t non_chunked_buf = nullptr) {
+    FILE* fp = detail::open_read(path);
+    if (!fp) {
+        fprintf(stderr, "%s: cannot open '%s' for streaming read\n", tag, path);
+        return false;
+    }
+    size_t file_size = 0;
+#if defined(_WIN32)
+    if (_fseeki64(fp, 0, SEEK_END) != 0) {
+        std::fclose(fp);
+        return false;
+    }
+    const __int64 end_pos = _ftelli64(fp);
+    if (end_pos < 0 || _fseeki64(fp, 0, SEEK_SET) != 0) {
+        std::fclose(fp);
+        return false;
+    }
+    file_size = (size_t)end_pos;
+#else
+    struct stat st {};
+    if (::fstat(fileno(fp), &st) != 0 || st.st_size < 0) {
+        std::fclose(fp);
+        return false;
+    }
+    file_size = (size_t)st.st_size;
+#if defined(POSIX_FADV_SEQUENTIAL)
+    (void)::posix_fadvise(fileno(fp), 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+#endif
+
+    const size_t data_off = gguf_get_data_offset(gctx);
+    struct TensorSpan {
+        size_t abs_off;
+        size_t nbytes;
+        ggml_tensor* t;
+        bool single_shot;
+    };
+    std::vector<TensorSpan> spans;
+    size_t max_buf = 0;
+    constexpr size_t kChunkBytes = 8 * 1024 * 1024;
+    for (ggml_tensor* t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        const char* name = ggml_get_name(t);
+        if (out_map)
+            (*out_map)[name] = t;
+        const int64_t tid = gguf_find_tensor(gctx, name);
+        if (tid < 0)
+            continue;
+        const size_t off = gguf_get_tensor_offset(gctx, tid);
+        const size_t nbytes = ggml_nbytes(t);
+        // Overflow-safe subtractive bounds check (same contract as mmap paths).
+        if (data_off > file_size || off > file_size - data_off || nbytes > file_size - data_off - off) {
+            fprintf(stderr,
+                    "%s: streaming load: tensor '%s' exceeds file bounds "
+                    "(off=%zu + nbytes=%zu > file_size=%zu) — file truncated?\n",
+                    tag, name, data_off + off, nbytes, file_size);
+            std::fclose(fp);
+            return false;
+        }
+        const bool single_shot = (non_chunked_buf != nullptr && t->buffer == non_chunked_buf);
+        const size_t need = single_shot ? nbytes : std::min(nbytes, kChunkBytes);
+        if (need > max_buf)
+            max_buf = need;
+        spans.push_back({data_off + off, nbytes, t, single_shot});
+    }
+    std::sort(spans.begin(), spans.end(),
+              [](const TensorSpan& a, const TensorSpan& b) { return a.abs_off < b.abs_off; });
+
+    std::vector<uint8_t> buf(max_buf);
+    size_t cur_pos = 0;
+    bool ok = true;
+    for (const auto& s : spans) {
+        if (s.nbytes == 0)
+            continue;
+        if (cur_pos != s.abs_off) {
+#if defined(_WIN32)
+            if (_fseeki64(fp, (int64_t)s.abs_off, SEEK_SET) != 0) {
+#else
+            if (fseeko(fp, (off_t)s.abs_off, SEEK_SET) != 0) {
+#endif
+                fprintf(stderr, "%s: fseek failed for tensor '%s' — file truncated?\n", tag, ggml_get_name(s.t));
+                ok = false;
+                break;
+            }
+            cur_pos = s.abs_off;
+        }
+        if (s.single_shot) {
+            if (std::fread(buf.data(), 1, s.nbytes, fp) != s.nbytes) {
+                fprintf(stderr, "%s: short read for tensor '%s' (%zu bytes expected) — file truncated?\n", tag,
+                        ggml_get_name(s.t), s.nbytes);
+                ok = false;
+                break;
+            }
+            ggml_backend_tensor_set(s.t, buf.data(), 0, s.nbytes);
+            cur_pos += s.nbytes;
+        } else {
+            size_t done = 0;
+            while (done < s.nbytes) {
+                const size_t chunk = std::min(s.nbytes - done, kChunkBytes);
+                if (std::fread(buf.data(), 1, chunk, fp) != chunk) {
+                    fprintf(stderr, "%s: short read for tensor '%s' (%zu bytes expected) — file truncated?\n", tag,
+                            ggml_get_name(s.t), s.nbytes);
+                    ok = false;
+                    break;
+                }
+                ggml_backend_tensor_set(s.t, buf.data(), done, chunk);
+                done += chunk;
+                cur_pos += chunk;
+            }
+            if (!ok)
+                break;
+        }
+    }
+    std::fclose(fp);
+    return ok;
+}
+
+} // namespace
 
 void apply_weight_usage(ggml_tensor* tensor, WeightUsagePolicy policy) {
     if (!policy.classify)
@@ -841,103 +963,13 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
         return false;
     }
 
-    MappedFile mf(path);
-    if (mf.ok) {
-        // Issue #94: the legacy alloc+copy path took 30-60 s for the
-        // 658 MB chatterbox-turbo T3 GGUF on slow disks, because each
-        // ggml_backend_tensor_set hit a synchronous page fault on
-        // its first access to the mmap source region. The zero-copy
-        // mmap path already hints WILLNEED (line 526) for the same
-        // reason; doing it here brings the legacy path's load time
-        // back in line for users who opt out of the zero-copy path
-        // with CRISPASR_GGUF_MMAP=0 (e.g. model files on network
-        // mounts where mmap would SIGBUS on disconnect).
-#if !defined(_WIN32)
-        if (!include_tensor)
-            ::posix_madvise(mf.base, mf.size, POSIX_MADV_WILLNEED);
-#endif
-    }
-    if (!mf.ok) {
-        // Fallback: read via FILE* pread/fseek. This is the rare path —
-        // most systems have working mmap. We implement it inline here so
-        // models don't have to.
-        FILE* fp = detail::open_read(path);
-        if (!fp) {
-            fprintf(stderr, "%s: cannot open '%s' for fread fallback\n", tag, path);
-            gguf_free(gctx);
-            release_weight_buffer(out.buf);
-            ggml_free(out.ctx);
-            out.ctx = nullptr;
-            return false;
-        }
-        const size_t data_off = gguf_get_data_offset(gctx);
-        std::vector<uint8_t> tbuf;
-        bool load_ok = true;
-        for (ggml_tensor* t = ggml_get_first_tensor(out.ctx); t; t = ggml_get_next_tensor(out.ctx, t)) {
-            out.tensors[ggml_get_name(t)] = t;
-            const int64_t tid = gguf_find_tensor(gctx, ggml_get_name(t));
-            if (tid < 0)
-                continue;
-            const size_t off = gguf_get_tensor_offset(gctx, tid);
-            const size_t nbytes = ggml_nbytes(t);
-            if (tbuf.size() < nbytes)
-                tbuf.resize(nbytes);
-#if defined(_WIN32)
-            if (_fseeki64(fp, (int64_t)(data_off + off), SEEK_SET) != 0) {
-                fprintf(stderr, "%s: fseek failed for tensor '%s' — file truncated?\n", tag, ggml_get_name(t));
-                load_ok = false;
-                break;
-            }
-#else
-            if (fseeko(fp, (off_t)(data_off + off), SEEK_SET) != 0) {
-                fprintf(stderr, "%s: fseek failed for tensor '%s' — file truncated?\n", tag, ggml_get_name(t));
-                load_ok = false;
-                break;
-            }
-#endif
-            if (fread(tbuf.data(), 1, nbytes, fp) != nbytes) {
-                fprintf(stderr, "%s: short read for tensor '%s' (%zu bytes expected) — file truncated?\n", tag,
-                        ggml_get_name(t), nbytes);
-                load_ok = false;
-                break;
-            }
-            ggml_backend_tensor_set(t, tbuf.data(), 0, nbytes);
-        }
-        fclose(fp);
-        if (!load_ok) {
-            fprintf(stderr, "%s: legacy loader failed — model file may be truncated or corrupt\n", tag);
-            gguf_free(gctx);
-            release_weight_buffer(out.buf);
-            ggml_free(out.ctx);
-            out.ctx = nullptr;
-            return false;
-        }
-    } else {
-        const size_t data_off = gguf_get_data_offset(gctx);
-        for (ggml_tensor* t = ggml_get_first_tensor(out.ctx); t; t = ggml_get_next_tensor(out.ctx, t)) {
-            out.tensors[ggml_get_name(t)] = t;
-            const int64_t tid = gguf_find_tensor(gctx, ggml_get_name(t));
-            if (tid < 0)
-                continue;
-            const size_t off = gguf_get_tensor_offset(gctx, tid);
-            const size_t nbytes = ggml_nbytes(t);
-            // Bounds check: prevent segfault on truncated GGUF files
-            // Overflow-safe: a crafted GGUF can set off/nbytes near SIZE_MAX so the
-            // additive data_off+off+nbytes wraps and passes the check. Compare
-            // subtractively (each subtraction is valid once the prior guard holds).
-            if (data_off > mf.size || off > mf.size - data_off || nbytes > mf.size - data_off - off) {
-                fprintf(stderr,
-                        "%s: mmap legacy path: tensor '%s' exceeds file bounds "
-                        "(off=%zu + nbytes=%zu > file_size=%zu) — file truncated?\n",
-                        tag, ggml_get_name(t), data_off + off, nbytes, mf.size);
-                gguf_free(gctx);
-                release_weight_buffer(out.buf);
-                ggml_free(out.ctx);
-                out.ctx = nullptr;
-                return false;
-            }
-            ggml_backend_tensor_set(t, (const char*)mf.base + data_off + off, 0, nbytes);
-        }
+    if (!stream_tensors_from_file(path, gctx, out.ctx, tag, &out.tensors)) {
+        gguf_free(gctx);
+        release_weight_buffer(out.buf);
+        ggml_free(out.ctx);
+        out.ctx = nullptr;
+        out.tensors.clear();
+        return false;
     }
 
     gguf_free(gctx);
@@ -1231,65 +1263,12 @@ bool load_weights_split(const char* path, ggml_backend_t gpu_backend, ggml_backe
         out.split_bufs.insert(out.split_bufs.end(), extra.begin(), extra.end());
     }
 
-    // Copy tensor data from the file. Use mmap when available for zero-
-    // copy where the kernel will demand-page; fall back to pread.
-    MappedFile mf(path);
-    if (!mf.ok) {
-        FILE* fp = detail::open_read(path);
-        if (!fp) {
-            fprintf(stderr, "%s: cannot open '%s' for fread fallback\n", tag, path);
-            free_weights(out);
-            gguf_free(gctx);
-            return false;
-        }
-        const size_t data_off = gguf_get_data_offset(gctx);
-        std::vector<uint8_t> tbuf;
-        for (ggml_tensor* t = ggml_get_first_tensor(out.ctx); t; t = ggml_get_next_tensor(out.ctx, t)) {
-            const int64_t tid = gguf_find_tensor(gctx, ggml_get_name(t));
-            if (tid < 0)
-                continue;
-            const size_t off = gguf_get_tensor_offset(gctx, tid);
-            const size_t nbytes = ggml_nbytes(t);
-            if (tbuf.size() < nbytes)
-                tbuf.resize(nbytes);
-#if defined(_WIN32)
-            if (_fseeki64(fp, (int64_t)(data_off + off), SEEK_SET) != 0)
-                break;
-#else
-            if (fseeko(fp, (off_t)(data_off + off), SEEK_SET) != 0)
-                break;
-#endif
-            if (fread(tbuf.data(), 1, nbytes, fp) != nbytes)
-                break;
-            ggml_backend_tensor_set(t, tbuf.data(), 0, nbytes);
-        }
-        fclose(fp);
-    } else {
-        const size_t data_off = gguf_get_data_offset(gctx);
-        for (ggml_tensor* t = ggml_get_first_tensor(out.ctx); t; t = ggml_get_next_tensor(out.ctx, t)) {
-            const int64_t tid = gguf_find_tensor(gctx, ggml_get_name(t));
-            if (tid < 0)
-                continue;
-            const size_t off = gguf_get_tensor_offset(gctx, tid);
-            const size_t nbytes = ggml_nbytes(t);
-            // Bounds check (mirrors load_weights' mmap paths): a crafted/truncated
-            // GGUF whose tensor offset+size runs past the mapping would SIGBUS, or
-            // copy adjacent memory into the tensor buffer (info leak). This split
-            // mmap path was the only one of the four missing the guard.
-            // Overflow-safe: a crafted GGUF can set off/nbytes near SIZE_MAX so the
-            // additive data_off+off+nbytes wraps and passes the check. Compare
-            // subtractively (each subtraction is valid once the prior guard holds).
-            if (data_off > mf.size || off > mf.size - data_off || nbytes > mf.size - data_off - off) {
-                fprintf(stderr,
-                        "%s: split mmap path: tensor '%s' exceeds file bounds "
-                        "(off=%zu + nbytes=%zu > file_size=%zu) — file truncated?\n",
-                        tag, ggml_get_name(t), data_off + off, nbytes, mf.size);
-                free_weights(out);
-                gguf_free(gctx);
-                return false;
-            }
-            ggml_backend_tensor_set(t, (const char*)mf.base + data_off + off, 0, nbytes);
-        }
+    // Stream tensor data sequentially in 8 MiB chunks to avoid faulting the
+    // whole GGUF into process RSS on the copy-to-backend path.
+    if (!stream_tensors_from_file(path, gctx, out.ctx, tag, nullptr)) {
+        free_weights(out);
+        gguf_free(gctx);
+        return false;
     }
 
     fprintf(stderr, "%s: weight residency: gpu=%zu MiB (%zu tensors), cpu=%zu MiB (%zu tensors)\n", tag,
@@ -1494,59 +1473,12 @@ bool load_weights_repack(const char* path, ggml_backend_t cpu_backend, IsMatmulW
         return false;
     }
 
-    // Copy. Every tensor goes through ggml_backend_tensor_set, which is a
-    // memcpy for the default partition and the repack rewrite for the other.
-    // There is no zero-copy variant of that second one — see the header.
-    MappedFile mf(path);
-    const size_t data_off = gguf_get_data_offset(gctx);
-    if (!mf.ok) {
-        FILE* fp = detail::open_read(path);
-        if (!fp) {
-            fprintf(stderr, "%s: cannot open '%s' for fread fallback\n", tag, path);
-            free_weights(out);
-            gguf_free(gctx);
-            return false;
-        }
-        std::vector<uint8_t> tbuf;
-        for (ggml_tensor* t = ggml_get_first_tensor(out.ctx); t; t = ggml_get_next_tensor(out.ctx, t)) {
-            const int64_t tid = gguf_find_tensor(gctx, ggml_get_name(t));
-            if (tid < 0)
-                continue;
-            const size_t off = gguf_get_tensor_offset(gctx, tid);
-            const size_t nbytes = ggml_nbytes(t);
-            if (tbuf.size() < nbytes)
-                tbuf.resize(nbytes);
-#if defined(_WIN32)
-            if (_fseeki64(fp, (int64_t)(data_off + off), SEEK_SET) != 0)
-                break;
-#else
-            if (fseeko(fp, (off_t)(data_off + off), SEEK_SET) != 0)
-                break;
-#endif
-            if (fread(tbuf.data(), 1, nbytes, fp) != nbytes)
-                break;
-            ggml_backend_tensor_set(t, tbuf.data(), 0, nbytes);
-        }
-        fclose(fp);
-    } else {
-        for (ggml_tensor* t = ggml_get_first_tensor(out.ctx); t; t = ggml_get_next_tensor(out.ctx, t)) {
-            const int64_t tid = gguf_find_tensor(gctx, ggml_get_name(t));
-            if (tid < 0)
-                continue;
-            const size_t off = gguf_get_tensor_offset(gctx, tid);
-            const size_t nbytes = ggml_nbytes(t);
-            // Same overflow-safe bounds check as the split mmap path.
-            if (data_off > mf.size || off > mf.size - data_off || nbytes > mf.size - data_off - off) {
-                fprintf(stderr,
-                        "%s: repack path: tensor '%s' exceeds file bounds "
-                        "(off=%zu + nbytes=%zu > file_size=%zu) — file truncated?\n",
-                        tag, ggml_get_name(t), data_off + off, nbytes, mf.size);
-                free_weights(out);
-                gguf_free(gctx);
-                return false;
-            }
-            ggml_backend_tensor_set(t, (const char*)mf.base + data_off + off, 0, nbytes);
-        }
+    // Copy sequentially via fread (repacked tensors require a single offset=0
+    // ggml_backend_tensor_set call; non-repacked tensors stream in 8 MiB chunks).
+    if (!stream_tensors_from_file(path, gctx, out.ctx, tag, nullptr, out.buf)) {
+        free_weights(out);
+        gguf_free(gctx);
+        return false;
     }
 
     if (n_repacked)
