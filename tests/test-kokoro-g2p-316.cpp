@@ -115,6 +115,14 @@ TEST_CASE("clock times, ISO dates, ranges, fractions and currency decimals", "[u
     REQUIRE(expand("3/4") == "three quarters");
     REQUIRE(expand("5/8") == "five eighths");
 
+    // Not ranges or fractions: phone numbers, dash chains, scores, 24/7, 9/11.
+    for (const char* s : {"555-1234", "1-800-555-1234", "030-123456", "978-3-16", "won 3-2"})
+        REQUIRE(expand(s).find(" to ") == std::string::npos);
+    REQUIRE(expand("800-1200 people") == "eight hundred to twelve hundred people");
+    REQUIRE(expand("1.5-2.5") == "one point five to two point five");
+    REQUIRE(expand("open 24/7").find("seventh") == std::string::npos);
+    REQUIRE(expand("on 9/11").find("eleventh") == std::string::npos);
+
     // Idiomatic two-decimal currency amounts.
     REQUIRE(expand("$19.99") == "nineteen dollars and ninety nine cents");
     REQUIRE(expand("$1.01") == "one dollar and one cent");
