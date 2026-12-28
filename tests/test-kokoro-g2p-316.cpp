@@ -83,6 +83,87 @@ TEST_CASE("decimals, separators, ordinals, signs and units", "[unit][kokoro][g2p
     // …and the postfix form every European locale writes.
     REQUIRE(expand("50\u20ac") == "fifty euros");
     REQUIRE(expand("50 \u20ac") == "fifty euros");
+    REQUIRE(expand("+15%") == "plus fifteen percent");
+}
+
+TEST_CASE("clock times, ISO dates, ranges, fractions and currency decimals", "[unit][kokoro][g2p]") {
+    // Clock times and time ranges.
+    REQUIRE(expand("2:30 PM") == "two thirty PM");
+    REQUIRE(expand("3:00 PM") == "three PM");
+    REQUIRE(expand("3:00") == "three o'clock");
+    REQUIRE(expand("14:00") == "fourteen o'clock");
+    REQUIRE(expand("00:00") == "midnight");
+    REQUIRE(expand("00:30") == "zero thirty");
+    REQUIRE(expand("08:05") == "eight oh five");
+    REQUIRE(expand("3:00-5:30 PM") == "three to five thirty PM");
+    REQUIRE(expand("08:05\xe2\x80\x93" "09:00 AM") == "eight oh five to nine AM");
+
+    // ISO dates (must not be split as ranges).
+    REQUIRE(expand("2026-12-22") == "December twenty second twenty twenty six");
+    REQUIRE(expand("1984-01-03") == "January third nineteen eighty four");
+
+    // Numeric and currency ranges.
+    REQUIRE(expand("15-20 minutes") == "fifteen to twenty minutes");
+    REQUIRE(expand("15\xe2\x80\x93" "20%") == "fifteen to twenty percent");
+    REQUIRE(expand("$10-$20") == "ten dollars to twenty dollars");
+    REQUIRE(expand("3-day") == "three-day");
+
+    // Common fractions.
+    REQUIRE(expand("1/2") == "one half");
+    REQUIRE(expand("3/2") == "three halves");
+    REQUIRE(expand("1/3") == "one third");
+    REQUIRE(expand("2/3") == "two thirds");
+    REQUIRE(expand("1/4") == "one quarter");
+    REQUIRE(expand("3/4") == "three quarters");
+    REQUIRE(expand("5/8") == "five eighths");
+
+    // Not ranges or fractions: phone numbers, dash chains, scores, 24/7, 9/11.
+    for (const char* s : {"555-1234", "1-800-555-1234", "030-123456", "978-3-16", "won 3-2"})
+        REQUIRE(expand(s).find(" to ") == std::string::npos);
+    REQUIRE(expand("800-1200 people") == "eight hundred to twelve hundred people");
+    REQUIRE(expand("1.5-2.5") == "one point five to two point five");
+    REQUIRE(expand("open 24/7").find("seventh") == std::string::npos);
+    REQUIRE(expand("on 9/11").find("eleventh") == std::string::npos);
+
+    // Boeing models are not ranges; other round three-digit pairs are.
+    REQUIRE(expand("a Boeing 737-800").find(" to ") == std::string::npos);
+    REQUIRE(expand("the 787-900").find(" to ") == std::string::npos);
+    REQUIRE(expand("rooms 101-200") == "rooms one hundred one to two hundred");
+    REQUIRE(expand("700-800 people") == "seven hundred to eight hundred people");
+
+    // Dates after "on", "since", "due" and the like are not fractions.
+    REQUIRE(expand("On 5/6 we met").find("sixths") == std::string::npos);
+    REQUIRE(expand("due 3/4").find("quarters") == std::string::npos);
+    REQUIRE(expand("on 3/4 of the days") == "on three quarters of the days");
+    REQUIRE(expand("about 3/4 full") == "about three quarters full");
+
+    // Idiomatic two-decimal currency amounts.
+    REQUIRE(expand("$19.99") == "nineteen dollars and ninety nine cents");
+    REQUIRE(expand("$1.01") == "one dollar and one cent");
+    REQUIRE(expand("$0.50") == "fifty cents");
+    REQUIRE(expand("$0.01") == "one cent");
+    REQUIRE(expand("$20.00") == "twenty dollars");
+    REQUIRE(expand("-$2.50") == "minus two dollars and fifty cents");
+    REQUIRE(expand("\u20ac19.99") == "nineteen euros and ninety nine cents");
+    REQUIRE(expand("\u00a34.50") == "four pounds and fifty pence");
+    REQUIRE(expand("\u00a30.01") == "one penny");
+}
+
+TEST_CASE("written-out currency reads like the symbol", "[unit][kokoro][g2p]") {
+    CHECK(expand("19.99 dollars") == "nineteen dollars and ninety nine cents");
+    CHECK(expand("12.50 euros.") == "twelve euros and fifty cents.");
+    CHECK(expand("0.50 dollars") == "fifty cents");
+    CHECK(expand("1 dollar") == "one dollar");
+    CHECK(expand("20 dollars") == "twenty dollars");
+    CHECK(expand("2.5 dollars") == "two point five dollars");
+    // "pounds" is as often a weight, and "5 dollar" is an adjective.
+    CHECK(expand("2.50 pounds of flour") == "two point five zero pounds of flour");
+    CHECK(expand("a 5 dollar bill") == "a five dollar bill");
+}
+
+TEST_CASE("fractions before punctuation", "[unit][kokoro][g2p]") {
+    CHECK(expand("only 3/4.") == "only three quarters.");
+    CHECK(expand("only 1/2, please") == "only one half, please");
 }
 
 TEST_CASE("alphanumeric tokens are left for the existing rules", "[unit][kokoro][g2p]") {
