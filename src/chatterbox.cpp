@@ -878,6 +878,15 @@ struct chatterbox_context {
         int n_speech_tokens = 0;
     } last_perf;
 
+    // Speaker projection and Perceiver output of the active voice. They depend on nothing else, so they are
+    // computed once per voice instead of once per sentence. Cleared whenever conds changes.
+    struct {
+        bool valid = false;
+        std::vector<float> spkr_proj;
+        std::vector<float> perceiver_out;
+        int perceiver_len = 0;
+    } cond_cache;
+
     // S3Gen context (lazy-loaded from set_s3gen_path)
     std::string s3gen_path;
     chatterbox_s3gen_context* s3gen_ctx = nullptr;
@@ -2245,9 +2254,10 @@ static float* run_t3_kv(chatterbox_context* c, const float* embeds, int n_tokens
     return r;
 }
 
-// Build the conditioning + text + speech_start embedding on CPU.
-// Returns concatenated embeddings (D, cond_len + text_len + 1).
-static std::vector<float> build_prefill_embeds(chatterbox_context* c, const std::vector<int32_t>& text_tokens) {
+// Fill c->cond_cache for the active voice; a no-op while it is valid.
+static void compute_voice_conditioning(chatterbox_context* c) {
+    if (c->cond_cache.valid)
+        return;
     const int D = (int)c->hp.hidden_size;
     const auto& m = c->t3;
 
@@ -2449,6 +2459,23 @@ static std::vector<float> build_prefill_embeds(chatterbox_context* c, const std:
             fprintf(stderr, "chatterbox: perceiver → %d conditioning tokens\n", perceiver_len);
         }
     }
+
+    c->cond_cache.spkr_proj = std::move(spkr_proj);
+    c->cond_cache.perceiver_out = std::move(perceiver_out);
+    c->cond_cache.perceiver_len = perceiver_len;
+    c->cond_cache.valid = true;
+}
+
+// Build the conditioning + text + speech_start embedding on CPU.
+// Returns concatenated embeddings (D, cond_len + text_len + 1).
+static std::vector<float> build_prefill_embeds(chatterbox_context* c, const std::vector<int32_t>& text_tokens) {
+    const int D = (int)c->hp.hidden_size;
+    const auto& m = c->t3;
+
+    compute_voice_conditioning(c);
+    const std::vector<float>& spkr_proj = c->cond_cache.spkr_proj;
+    const std::vector<float>& perceiver_out = c->cond_cache.perceiver_out;
+    const int perceiver_len = c->cond_cache.perceiver_len;
 
     int cond_len = 1 + perceiver_len; // spkr(1) + perceiver(32)
 
@@ -4057,6 +4084,7 @@ static int chatterbox_load_voice_gguf(chatterbox_context* ctx, const char* path)
         ctx->voice_buf_w = nullptr;
     }
     ctx->voice_tensors.clear();
+    ctx->cond_cache.valid = false;
 
     // Optional scalar metadata (emotion_adv, gen_prompt_token_len) lives in
     // the GGUF kv table — read it via the metadata-only pass first.
@@ -4280,6 +4308,7 @@ static int chatterbox_install_native_voice(chatterbox_context* ctx, const float 
         ctx->voice_buf_w = nullptr;
     }
     ctx->voice_tensors.clear();
+    ctx->cond_cache.valid = false;
 
     // Up to 5 tensors: speaker_emb + speech_prompt_tokens + prompt_token
     // + prompt_feat + gen.embedding. The atomic install only fires when
