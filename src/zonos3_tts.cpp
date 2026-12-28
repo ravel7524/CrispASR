@@ -12,11 +12,13 @@
 #include "ggml-backend.h"
 #include "core/ggml_cpu_backend.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -25,6 +27,8 @@ struct zonos3_tts_context {
     zonos3_model model;
     zac_model codec;
     bool codec_loaded = false;
+    zonos3_batch_ctx batch_cache;
+    std::unique_ptr<zac_stream> stream_cache;
     std::string codec_path;
     std::vector<float> speaker;   // empty = no speaker row
     std::vector<int32_t> buckets; // [n_cond]; count = unknown
@@ -89,6 +93,9 @@ extern "C" zonos3_tts_context* zonos3_tts_init_from_file(const char* path, zonos
 extern "C" void zonos3_tts_free(zonos3_tts_context* ctx) {
     if (!ctx)
         return;
+    // Destroy persistent caches before freeing their owning models/backends.
+    ctx->stream_cache.reset();
+    zonos3_batch_free(ctx->batch_cache);
     if (ctx->codec_loaded)
         zac_free(ctx->codec);
     zonos3_model_free(ctx->model);
@@ -183,7 +190,8 @@ extern "C" int32_t* zonos3_tts_generate_codes(zonos3_tts_context* ctx, const cha
         cfg = 1.0f; // CFG twin needs a speaker row
     std::vector<int32_t> generated;
     int eos = -1;
-    const int n = zonos3_generate(ctx->model, prompt, max_frames, make_sampling(ctx), cfg, generated, eos, true);
+    const int n = zonos3_generate_reuse(ctx->batch_cache, ctx->model, prompt, max_frames, make_sampling(ctx), cfg,
+                                        generated, eos);
     if (n < 0)
         return nullptr;
     std::vector<int32_t> codes = zonos3_prefill_codes(ctx->model, prompt);
@@ -215,8 +223,10 @@ extern "C" float* zonos3_tts_decode_codes(zonos3_tts_context* ctx, const int32_t
         set_threads(ctx->codec.backend, ctx->params.n_threads);
         ctx->codec_loaded = true;
     }
+    if (!ctx->stream_cache)
+        ctx->stream_cache = std::make_unique<zac_stream>();
     std::vector<float> audio;
-    if (!zac_decode(ctx->codec, codes, frames, (int)ctx->model.hp.n_codebooks, eos, audio))
+    if (!zac_decode_reuse(ctx->codec, *ctx->stream_cache, codes, frames, (int)ctx->model.hp.n_codebooks, eos, audio))
         return nullptr;
     const size_t drop = std::min(audio.size(), (size_t)prefill * zac_samples_per_frame(ctx->codec));
     audio.erase(audio.begin(), audio.begin() + drop);
@@ -265,6 +275,111 @@ extern "C" float* zonos3_tts_synthesize(zonos3_tts_context* ctx, const char* tex
     float* pcm = frames > prefill ? zonos3_tts_decode_codes(ctx, codes, frames, eos, prefill, out_n) : nullptr;
     free(codes);
     return pcm;
+}
+
+extern "C" int zonos3_tts_synthesize_streaming(zonos3_tts_context* ctx, const char* text, int chunk_frames,
+                                               zonos3_tts_pcm_callback cb, void* user_data) {
+    if (!ctx || !text || !cb)
+        return -1;
+    if (!ctx->codec_loaded) {
+        if (ctx->codec_path.empty() || !zac_load(ctx->codec, ctx->codec_path.c_str(), ctx->params.use_gpu)) {
+            fprintf(stderr, "zonos3: cannot load codec '%s'\n", ctx->codec_path.c_str());
+            return -1;
+        }
+        set_threads(ctx->codec.backend, ctx->params.n_threads);
+        ctx->codec_loaded = true;
+    }
+    zonos3_prompt prompt;
+    if (!build_prompt(ctx, text, prompt))
+        return -1;
+    const int max_frames = ctx->params.max_frames > 0 ? ctx->params.max_frames : zonos3_generation().max_frames;
+    if ((int64_t)prompt.n_rows + max_frames > ctx->model.hp.n_ctx_train)
+        return -1;
+    float cfg = ctx->params.cfg_scale;
+    if (cfg != 1.0f && prompt.speaker_rows <= 0)
+        cfg = 1.0f;
+
+    if (!ctx->stream_cache)
+        ctx->stream_cache = std::make_unique<zac_stream>();
+    zac_stream& st = *ctx->stream_cache;
+    zac_stream_reset(ctx->codec, st);
+
+    const int ncb = (int)ctx->model.hp.n_codebooks;
+    const int first_chunk = chunk_frames > 0 ? chunk_frames : 4;
+    const int max_chunk = std::max(first_chunk, 16);
+    int next_chunk = first_chunk; // doubles up to max_chunk, so a chunk is never far longer than the one playing
+    const float gain = zac_output_gain(ctx->codec, -1.0);
+    size_t drop_remaining = (size_t)prompt.prefill_frames * (size_t)zac_samples_per_frame(ctx->codec);
+    bool first_emitted = false;
+    bool decode_failed = false;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    std::vector<int32_t> codes = zonos3_prefill_codes(ctx->model, prompt);
+    std::vector<float> chunk_audio;
+
+    auto emit_audio = [&](std::vector<float>& samples, bool is_final) {
+        if (drop_remaining > 0) {
+            const size_t d = std::min(drop_remaining, samples.size());
+            samples.erase(samples.begin(), samples.begin() + (ptrdiff_t)d);
+            drop_remaining -= d;
+        }
+        if (!samples.empty()) {
+            for (float& v : samples)
+                v *= gain;
+            zonos3_soft_limit(samples.data(), samples.size());
+            if (!first_emitted) {
+                first_emitted = true;
+                if (ctx->params.verbosity > 0) {
+                    const double ttfa_ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    fprintf(stderr, "zonos3: [stream] time-to-first-chunk %.1f ms (%zu samples)\n", ttfa_ms,
+                            samples.size());
+                }
+            }
+            cb(samples.data(), (int)samples.size(), is_final ? 1 : 0, user_data);
+        } else if (is_final) {
+            cb(nullptr, 0, 1, user_data);
+        }
+    };
+
+    int end = -1; // first frame after the speech, once the stop code was sampled
+    auto on_frame = [&](int /*step*/, const int32_t* frame, int /*cb_ncb*/) -> bool {
+        codes.insert(codes.end(), frame, frame + ncb);
+        const int H = (int)(codes.size() / ncb);
+        // Same rule as zonos3_slot_sample. A few more rows follow the stop code; they are not speech.
+        for (int cb = ncb - 1; end < 0 && cb >= 0; --cb)
+            if (frame[cb] == (int32_t)ctx->model.hp.eoa_id)
+                end = std::max(0, H - 1 - cb);
+        const int complete = end >= 0 ? std::min(end, H - (ncb - 1)) : H - (ncb - 1);
+        const int target_step = first_emitted ? next_chunk : (prompt.prefill_frames + first_chunk - st.n_done);
+        if (complete > st.n_done && (complete - st.n_done) >= std::max(1, target_step)) {
+            chunk_audio.clear();
+            if (!zac_stream_decode(ctx->codec, st, codes.data(), H, complete, chunk_audio)) {
+                decode_failed = true;
+                return false;
+            }
+            if (!chunk_audio.empty())
+                emit_audio(chunk_audio, false);
+            next_chunk = std::min(max_chunk, 2 * next_chunk);
+        }
+        return true;
+    };
+
+    std::vector<int32_t> generated;
+    int eos = -1;
+    const int n = zonos3_generate_reuse(ctx->batch_cache, ctx->model, prompt, max_frames, make_sampling(ctx), cfg,
+                                        generated, eos, on_frame);
+    if (n < 0 || decode_failed)
+        return -1;
+    const int H = (int)(codes.size() / ncb);
+    const int E = std::min(eos >= 0 ? eos : H, H - (ncb - 1));
+    chunk_audio.clear();
+    if (E > st.n_done && !zac_stream_decode(ctx->codec, st, codes.data(), H, E, chunk_audio))
+        return -1;
+    if (!zac_stream_flush(ctx->codec, st, chunk_audio))
+        return -1;
+    emit_audio(chunk_audio, true);
+    return 0;
 }
 
 extern "C" void zonos3_tts_free_audio(float* pcm) {

@@ -307,3 +307,9 @@ int zonos3_generate(const zonos3_model& model, const zonos3_prompt& prompt, int 
                     float cfg_scale, std::vector<int32_t>& out_codes, int& eos_frame, bool use_kv = true,
                     std::vector<int32_t>* out_full_ids = nullptr, const zonos3_frame_cb& on_frame = {},
                     const zonos3_steering* steering = nullptr, const zonos3_generate_features* features = nullptr);
+// Same as zonos3_generate (KV path), reusing a caller-owned zonos3_batch_ctx across utterances
+// so KV/GDN allocations, decode ladders, and Vulkan captured command buffers stay warm.
+int zonos3_generate_reuse(zonos3_batch_ctx& bc, const zonos3_model& model, const zonos3_prompt& prompt, int max_frames,
+                          const zonos3_sampling& sp, float cfg_scale, std::vector<int32_t>& out_codes, int& eos_frame,
+                          const zonos3_frame_cb& on_frame = {}, const zonos3_steering* steering = nullptr,
+                          const zonos3_generate_features* features = nullptr);

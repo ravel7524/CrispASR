@@ -121,8 +121,13 @@ bool zac_stream_decode(const zac_model& m, zac_stream& st, const int32_t* codes,
                        std::vector<float>& audio);
 // End of stream: flush the iSTFT/mixer holdback and the resampler tail so the total equals n_done * hop samples.
 bool zac_stream_flush(const zac_model& m, zac_stream& st, std::vector<float>& audio);
+// Reset stream counters/buffers for a fresh utterance while preserving GPU KV/history allocations and kv_id.
+void zac_stream_reset(const zac_model& m, zac_stream& st);
 // Whole-utterance decode of min(eos (if >= 0), H - (n_codebooks-1)) frames.
 bool zac_decode(const zac_model& m, const int32_t* codes, int H, int W, int eos, std::vector<float>& audio);
+// Same as zac_decode, reusing a caller-owned zac_stream across utterances to keep GPU buffers & graphs warm.
+bool zac_decode_reuse(const zac_model& m, zac_stream& st, const int32_t* codes, int H, int W, int eos,
+                      std::vector<float>& audio);
 // Linear output gain 10^(-db/20) for the decoder's headroom (db < 0 selects the model's own headroom_db).
 // zac_decode / zac_stream_* output is raw decoder level; callers apply the gain.
 float zac_output_gain(const zac_model& m, double headroom_db);

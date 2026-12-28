@@ -1738,18 +1738,39 @@ static int generate_kv(const zonos3_model& m, const std::vector<float>& prompt_i
                        const std::vector<float>& twin_ids, const zonos3_prompt* twin, float cfg_scale, int max_frames,
                        const zonos3_sampling& sp, std::vector<int32_t>& out_codes, int& eos_frame,
                        const zonos3_frame_cb& on_frame, const zonos3_steering* steering,
-                       const zonos3_generate_features* features) {
+                       const zonos3_generate_features* features, zonos3_batch_ctx* persistent_bc = nullptr) {
     const int ncb = (int)m.hp.n_codebooks, av = (int)m.hp.audio_vocab;
     const int n0 = prompt.n_rows, n_twin = twin ? twin->n_rows : 0;
-    zonos3_batch_ctx bc;
+    zonos3_batch_ctx local_bc;
+    zonos3_batch_ctx& bc = persistent_bc ? *persistent_bc : local_bc;
+    const bool owns_bc = (persistent_bc == nullptr);
     const bool steered = steering && steering->hidden_active();
     const bool probed = features && features->probe.enabled();
     zonos3_batch_features batch_features;
     if (probed)
         batch_features.probe_max_text = features->probe.text_len;
-    if (!zonos3_batch_init(bc, m, twin ? 2 : 1, std::max(n0, n_twin) + max_frames,
-                           steered ? steering->sources : std::vector<int>{}, batch_features))
-        return -1;
+    const int need_slots = twin ? 2 : 1;
+    const int need_cap = std::max(n0, n_twin) + max_frames;
+    const std::vector<int> need_steer = steered ? steering->sources : std::vector<int>{};
+    const bool can_reuse = !owns_bc && bc.model == &m && bc.n_slots == need_slots && bc.slot_cap >= need_cap &&
+                           bc.steer_sources == need_steer &&
+                           bc.features.probe_max_text == batch_features.probe_max_text;
+    if (!can_reuse) {
+        const int alloc_cap = owns_bc ? need_cap : std::min((int)m.hp.n_ctx_train, std::max(need_cap, 2560));
+        if (!zonos3_batch_init(bc, m, need_slots, alloc_cap, need_steer, batch_features))
+            return -1;
+    } else {
+        // After a longer request, a reused allocator would place the prefill tensors differently. Metal then fuses
+        // other ops, and the changed rounding would make the same seed speak differently.
+        ggml_gallocr_free(bc.galloc_prefill);
+        bc.galloc_prefill = ggml_gallocr_new(m.buft);
+        if (!bc.galloc_prefill)
+            return -1;
+    }
+    auto cleanup_on_fail = [&]() {
+        if (owns_bc)
+            zonos3_batch_free(bc);
+    };
     zonos3_sampler sampler(sp, m.hp);
     zonos3_slot slot, slot_twin;
     slot.index = 0;
@@ -1773,12 +1794,12 @@ static int generate_kv(const zonos3_model& m, const std::vector<float>& prompt_i
         guided.resize(logits.size());
         if (!zonos3_batch_pair_prefill(bc, 0, prompt_ids.data(), n0, prompt.cond, logits.data(), 1, twin_ids.data(),
                                        n_twin, twin->cond, twin_logits.data())) {
-            zonos3_batch_free(bc);
+            cleanup_on_fail();
             return -1;
         }
         active.push_back(&slot_twin);
     } else if (!zonos3_batch_slot_prefill(bc, 0, prompt_ids.data(), n0, prompt.cond, logits.data())) {
-        zonos3_batch_free(bc);
+        cleanup_on_fail();
         return -1;
     }
     if (features && features->step_logits)
@@ -1804,7 +1825,7 @@ static int generate_kv(const zonos3_model& m, const std::vector<float>& prompt_i
                 slot_twin.steer = slot.steer;
         }
         if (!zonos3_batch_step(bc, active)) {
-            zonos3_batch_free(bc);
+            cleanup_on_fail();
             return -1;
         }
         memcpy(logits.data(), zonos3_batch_slot_logits(bc, 0), logits.size() * sizeof(float));
@@ -1823,7 +1844,44 @@ static int generate_kv(const zonos3_model& m, const std::vector<float>& prompt_i
                 steps, elapsed, steps / elapsed, elapsed * ZONOS3_FRAME_RATE / steps);
     }
     const int count = slot.step;
-    zonos3_batch_free(bc);
+    if (owns_bc)
+        zonos3_batch_free(bc);
+    return count;
+}
+
+int zonos3_generate_reuse(zonos3_batch_ctx& bc, const zonos3_model& m, const zonos3_prompt& prompt, int max_frames,
+                          const zonos3_sampling& sp, float cfg_scale, std::vector<int32_t>& out_codes, int& eos_frame,
+                          const zonos3_frame_cb& on_frame, const zonos3_steering* steering,
+                          const zonos3_generate_features* features) {
+    eos_frame = -1;
+    if (!std::isfinite(cfg_scale) || cfg_scale < 0) {
+        fprintf(stderr, "zonos3: speaker CFG scale must be finite and nonnegative\n");
+        return -1;
+    }
+    const int W = (int)m.hp.n_codebooks + 1;
+    const int n0 = prompt.n_rows;
+    std::vector<float> prompt_ids(prompt.ids.begin(), prompt.ids.end()), twin_ids;
+    if (max_frames <= 0 || n0 <= 0 || n0 > (int)m.hp.n_ctx_train - max_frames || prompt.ids.size() != (size_t)n0 * W ||
+        prompt.prefill_frames < 0 || prompt.prefill_frames > n0 || !valid_ids(m, prompt_ids.data(), n0)) {
+        fprintf(stderr, "zonos3: prompt and generation exceed model context\n");
+        return -1;
+    }
+    zonos3_prompt twin;
+    const bool cfg = cfg_scale != 1.0f;
+    if (cfg) {
+        if (!zonos3_build_cfg_twin(m, prompt, twin))
+            return -1;
+        twin_ids.assign(twin.ids.begin(), twin.ids.end());
+        twin.cond.accent = prompt.cond.accent;
+        twin.cond.accent_strength = prompt.cond.accent_strength;
+    }
+    const size_t original = out_codes.size();
+    const int count = generate_kv(m, prompt_ids, prompt, twin_ids, cfg ? &twin : nullptr, cfg_scale, max_frames, sp,
+                                  out_codes, eos_frame, on_frame, steering, features, &bc);
+    if (count < 0) {
+        out_codes.resize(original);
+        return -1;
+    }
     return count;
 }
 

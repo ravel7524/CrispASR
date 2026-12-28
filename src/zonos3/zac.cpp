@@ -1585,7 +1585,34 @@ float zac_output_gain(const zac_model& m, double headroom_db) {
     return powf(10.0f, (float)(-db / 20.0));
 }
 
-bool zac_decode(const zac_model& m, const int32_t* codes, int H, int W, int eos, std::vector<float>& audio) {
+void zac_stream_reset(const zac_model& m, zac_stream& st) {
+    st.n_done = 0;
+    st.conv.clear();
+    for (int i = 0; i < 2; ++i) {
+        st.ola[i].clear();
+        st.env[i].clear();
+        st.ola_base[i] = 0;
+        st.mix_in[i].clear();
+        st.mix_avail[i] = 0;
+    }
+    st.head_frames = 0;
+    st.head_done = false;
+    st.mix_base = 0;
+    st.mix_next = 0;
+    st.rs_buf.clear();
+    st.rs_base = 0;
+    st.rs_in = 0;
+    st.rs_next_block = 0;
+    if (st.owner == &m) {
+        if (st.buf_kv)
+            ggml_backend_buffer_clear(st.buf_kv, 0);
+        if (st.buf_hist)
+            ggml_backend_buffer_clear(st.buf_hist, 0);
+    }
+}
+
+bool zac_decode_reuse(const zac_model& m, zac_stream& st, const int32_t* codes, int H, int W, int eos,
+                      std::vector<float>& audio) {
     if (W != m.n_codebooks) {
         fprintf(stderr, "zac: codes have %d codebooks, expected %d\n", W, m.n_codebooks);
         return false;
@@ -1595,7 +1622,7 @@ bool zac_decode(const zac_model& m, const int32_t* codes, int H, int W, int eos,
         fprintf(stderr, "zac: no frames to decode (eos=%d, H=%d)\n", eos, H);
         return false;
     }
-    zac_stream st;
+    zac_stream_reset(m, st);
     audio.clear();
     const auto t0 = std::chrono::steady_clock::now();
     if (!zac_stream_decode(m, st, codes, H, E, audio) || !zac_stream_flush(m, st, audio))
@@ -1610,4 +1637,9 @@ bool zac_decode(const zac_model& m, const int32_t* codes, int H, int W, int eos,
     fprintf(stderr, "zac: H=%d eos=%d -> %d frames, %zu samples = %.2fs, rms=%.4f peak=%.4f, decode %.2fs (RTF %.3f)\n",
             H, eos, E, audio.size(), audio_s, sqrt(rms / audio.size()), peak, secs, secs / audio_s);
     return true;
+}
+
+bool zac_decode(const zac_model& m, const int32_t* codes, int H, int W, int eos, std::vector<float>& audio) {
+    zac_stream st;
+    return zac_decode_reuse(m, st, codes, H, W, eos, audio);
 }

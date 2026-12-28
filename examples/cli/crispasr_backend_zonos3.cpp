@@ -82,7 +82,7 @@ public:
     }
 
     const char* name() const override { return "zonos3"; }
-    uint32_t capabilities() const override { return CAP_TTS | CAP_TEMPERATURE; }
+    uint32_t capabilities() const override { return CAP_TTS | CAP_TEMPERATURE | CAP_STREAMING; }
     int input_sample_rate() const override { return 16000; }
     int tts_sample_rate() const override { return 44100; }
 
@@ -101,6 +101,25 @@ public:
         std::vector<float> out(pcm, pcm + n);
         zonos3_tts_free_audio(pcm);
         return out;
+    }
+
+    void synthesize_streaming(const std::string& text, const whisper_params& p,
+                              crispasr_pcm_stream_callback cb) override {
+        if (!ctx_ || !cb)
+            return;
+        zonos3_tts_set_seed(ctx_, (uint32_t)p.seed);
+        if (!getenv("CRISPASR_ZONOS3_GREEDY"))
+            zonos3_tts_set_temperature(ctx_, p.temperature > 0.0f ? p.temperature : -1.0f);
+        if (!apply_voice(p.tts_voice.empty() ? default_voice_ : p.tts_voice, p.tts_voice_dir))
+            return;
+        struct CbWrap {
+            crispasr_pcm_stream_callback* fn;
+        } wrap{&cb};
+        auto c_cb = [](const float* pcm, int n_samples, int is_final, void* ud) {
+            auto* w = static_cast<CbWrap*>(ud);
+            (*w->fn)(pcm, n_samples, is_final != 0);
+        };
+        zonos3_tts_synthesize_streaming(ctx_, text.c_str(), 0, c_cb, &wrap);
     }
 
     std::vector<crispasr_segment> transcribe(const float*, int, int64_t, const whisper_params&) override { return {}; }

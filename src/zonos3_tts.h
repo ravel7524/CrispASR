@@ -44,6 +44,13 @@ int zonos3_tts_get_sample_rate(const struct zonos3_tts_context* ctx);
 
 // Returns malloc'd 44.1 kHz mono PCM (free with zonos3_tts_free_audio), NULL on error.
 float* zonos3_tts_synthesize(struct zonos3_tts_context* ctx, const char* text, int* out_n);
+// Streaming callback invoked with each decoded 44.1 kHz mono PCM chunk; is_final != 0 on the last chunk.
+typedef void (*zonos3_tts_pcm_callback)(const float* pcm, int n_samples, int is_final, void* user_data);
+// Streamed synthesis using on_frame + zac_stream_decode. chunk_frames is the first chunk (<= 0: 4); later chunks double
+// up to 16.
+// Returns 0 on success, -1 on error.
+int zonos3_tts_synthesize_streaming(struct zonos3_tts_context* ctx, const char* text, int chunk_frames,
+                                    zonos3_tts_pcm_callback cb, void* user_data);
 // Generate codes only: malloc'd [*out_frames, 10] int32 audio-stream codes (silence prefill + generated rows, still
 // delayed), *out_eos = eos frame (audio-stream units) or -1.
 int32_t* zonos3_tts_generate_codes(struct zonos3_tts_context* ctx, const char* text, int* out_frames, int* out_eos,
