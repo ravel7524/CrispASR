@@ -4393,6 +4393,21 @@ catch_discover_tests(test-vad-failover
     PROPERTIES LABELS "unit;vad-failover"
 )
 
+# ─── test-core-fft — core/fft.h against a double-precision DFT
+add_executable(test-core-fft
+    test-core-fft.cpp
+)
+target_include_directories(test-core-fft PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(test-core-fft PRIVATE
+    Catch2::Catch2WithMain
+)
+catch_discover_tests(test-core-fft
+    TEST_SPEC "[fft]"
+    PROPERTIES LABELS "unit"
+)
+
 # ─── test-core-dither — deterministic Gaussian dither for feature front ends
 # (core/dither.h; issue #643: without it digital silence reached Cohere
 # Transcribe 2 as an all-zero input and was transcribed as a looping sentence).
