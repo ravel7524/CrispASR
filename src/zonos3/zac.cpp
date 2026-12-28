@@ -37,6 +37,19 @@
 
 #include <deque>
 
+static bool on_vulkan(const zac_model& m) {
+    const char* name = m.is_gpu && m.backend ? ggml_backend_name(m.backend) : nullptr;
+    return name && std::strstr(name, "Vulkan");
+}
+
+// GGML_PREC_F32 rules out ggml-vulkan's KHR_coopmat kernels (FP16), which decode faster.
+static bool strict_f32(const zac_model& m) {
+    if (!on_vulkan(m))
+        return true;
+    const char* env = std::getenv("CRISPASR_ZAC_STRICT_F32");
+    return env && *env && *env != '0';
+}
+
 ggml_tensor* zac_model::get(const std::string& n) const {
     auto it = t.find(n);
     if (it == t.end()) {
@@ -881,7 +894,8 @@ static ggml_tensor* moss_layer(render_ctx& rc, ggml_tensor* x, const std::string
         }
     } else if (m.use_fattn) {
         o = ggml_flash_attn_ext(ctx, qp, kw, vw, mask, 1.0f / sqrtf((float)hd), 0.0f, 0.0f);
-        ggml_prec_set_acc(o, GGML_PREC_F32);
+        if (strict_f32(m))
+            ggml_prec_set_acc(o, GGML_PREC_F32);
         o = ggml_reshape_2d(ctx, o, d, T); // [hd, nh, T]
     } else {
         ggml_tensor* kq = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, kw, qp), mask, 1.0f / sqrtf((float)hd), 0.0f);
@@ -944,14 +958,19 @@ ggml_tensor* moss(ggml_context* ctx, ggml_cgraph* graph, const zac_model& m, ggm
 // samples) so the reused allocator sees only a few shapes. Streamed GPU output matches buffered
 // output to sub-millisample level, not bit-for-bit (reductions depend on the graph width).
 constexpr int GPU_MAX_CHUNK = 32;
-constexpr int GPU_WIDTHS[] = {4, 8, 16, 32};
+constexpr int VULKAN_MAX_CHUNK = 64;
+constexpr int GPU_WIDTHS[] = {4, 8, 16, 32, 64};
 constexpr int CPU_CHUNK = 64; // measured best of {32, 64, 128} on M3 (buffered RTF 0.267/0.241/0.306)
+
+static int max_chunk_frames(const zac_model& m) {
+    return on_vulkan(m) ? VULKAN_MAX_CHUNK : m.is_gpu ? GPU_MAX_CHUNK : CPU_CHUNK;
+}
 
 static int gpu_width(int n) {
     for (int w : GPU_WIDTHS)
         if (w >= n)
             return w;
-    return GPU_MAX_CHUNK;
+    return VULKAN_MAX_CHUNK;
 }
 
 zac_stream::~zac_stream() {
@@ -1021,7 +1040,7 @@ zac_stream& zac_stream::operator=(zac_stream&& o) noexcept {
 // Per-stage K/V ring caches sized so the window [p0 - context + 1, p0 + T - 1] of any chunk
 // (T <= max chunk width in columns) maps to distinct rows.
 static bool zac_stream_alloc(const zac_model& m, zac_stream& st) {
-    const int max_chunk = m.is_gpu ? GPU_MAX_CHUNK : CPU_CHUNK;
+    const int max_chunk = max_chunk_frames(m);
     size_t n_tensors = 0;
     for (const zac_stage_hp& hp : m.stages)
         n_tensors += 2 * (size_t)hp.n_layer;
@@ -1295,7 +1314,8 @@ static std::shared_ptr<zac_model::zac_graph> build_decode_graph(const zac_model&
         ggml_build_forward_expand(graph, h);
     // Chunk width may select different CUDA GEMM kernels. Keep their operand/
     // accumulation precision identical for buffered and streamed rendering.
-    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+    const bool strict = strict_f32(m);
+    for (int i = 0; strict && i < ggml_graph_n_nodes(graph); ++i) {
         auto* node = ggml_graph_node(graph, i);
         if (node->op == GGML_OP_MUL_MAT)
             ggml_prec_set_acc(node, GGML_PREC_F32);
@@ -1564,7 +1584,7 @@ bool zac_stream_decode(const zac_model& m, zac_stream& st, const int32_t* codes,
         fprintf(stderr, "zac: stream used with a different codec model\n");
         return false;
     }
-    const int chunk = m.is_gpu ? GPU_MAX_CHUNK : CPU_CHUNK;
+    const int chunk = max_chunk_frames(m);
     std::vector<float> internal;
     while (st.n_done < f_hi) {
         const int n = std::min(chunk, f_hi - st.n_done);
