@@ -60,6 +60,7 @@
 //     - encoder/decoder up-/downsample = 1920, 12.5 fps @ 24 kHz
 
 #include "qwen3_tts.h"
+#include "qwen3_tts_stream.h"
 #include "qwen3_tts_capture.h"
 #include "qwen3_tts_hip_policy.h"
 #include "qwen3_tts_voice_pack.h"
@@ -8205,6 +8206,8 @@ extern "C" float* qwen3_tts_synthesize_streaming(struct qwen3_tts_context* ctx, 
         fprintf(stderr, "qwen3_tts: vocab empty — re-convert with the updated converter\n");
         return nullptr;
     }
+    // An explicit chunk size is kept; the default starts at 8 frames and grows.
+    const bool grow_chunks = chunk_frames <= 0 && !env_bool("CRISPASR_QWEN3_TTS_STREAM_FIXED_CHUNK");
     if (chunk_frames <= 0) {
         chunk_frames = 8;
     }
@@ -8237,6 +8240,7 @@ extern "C" float* qwen3_tts_synthesize_streaming(struct qwen3_tts_context* ctx, 
     std::vector<int32_t> all_codes; // flattened (T_frames, 16)
     std::vector<float> full_pcm;    // concatenated emitted PCM (return value)
     int frames_emitted = 0;         // frames whose PCM has already been pushed
+    double window_decode_ms = 0.0;  // codec time of the last window, without the callback
     const int frame_samples = 1920; // 24 kHz / 12.5 Hz codec rate
 
     // Decode the window [emit_lo .. n_frames) and emit the tail (frames
@@ -8259,7 +8263,9 @@ extern "C" float* qwen3_tts_synthesize_streaming(struct qwen3_tts_context* ctx, 
                                                                            pre_roll_frames, expected_discard, true)
                                             : std::numeric_limits<size_t>::max();
         int n_pcm = 0;
+        const double t_decode = now_ms();
         float* pcm = codec_decode_codes(ctx, window_codes, W, &n_pcm);
+        window_decode_ms = now_ms() - t_decode;
         if (!pcm || n_pcm <= 0) {
             free(pcm);
             return false;
@@ -8288,19 +8294,43 @@ extern "C" float* qwen3_tts_synthesize_streaming(struct qwen3_tts_context* ctx, 
         return true;
     };
 
-    // Per-frame hook driven by the shared AR loop: every chunk_frames new
+    // Per-frame hook driven by the shared AR loop: every cur_chunk new
     // frames, decode + emit a window. Returns false to stop the loop on a
     // decode failure (signalled to the caller via emit_failed).
+    //
+    // Every window decodes up to overlap_frames of left context again, so small
+    // chunks spend most of the codec time on frames that were already played.
+    // With the default size, qwen3_tts_stream::next_chunk() doubles the chunk
+    // when that does not interrupt playback.
+    int cur_chunk = chunk_frames;
+    double t_chunk = now_ms(); // end of the previous window
+    double play_end_ms = 0.0;  // when a player that started with the first chunk runs dry
     double t0 = bench ? now_ms() : 0.0;
     double t_codec = 0.0;
     bool first_chunk_logged = false;
     bool emit_failed = false;
     auto on_frame = [&](int frame) -> bool {
-        if ((frame + 1) - frames_emitted >= chunk_frames) {
-            const double tc = bench ? now_ms() : 0.0;
+        if ((frame + 1) - frames_emitted >= cur_chunk) {
+            const double tc = now_ms();
+            const int n_new = frame + 1 - frames_emitted;
+            const int n_window = n_new + std::min(frames_emitted, overlap_frames);
+            const bool first = frames_emitted == 0;
             if (!emit_window(frame + 1, /*is_final=*/false)) {
                 emit_failed = true;
                 return false;
+            }
+            if (grow_chunks) {
+                const double t = now_ms();
+                play_end_ms = (first ? t : std::max(play_end_ms, t)) + n_new * qwen3_tts_stream::FRAME_MS;
+                qwen3_tts_stream::Timing timing;
+                timing.generate_ms = (tc - t_chunk) / n_new;
+                timing.decode_ms = window_decode_ms / n_window;
+                timing.buffered_ms = play_end_ms - t;
+                // The time before the first chunk includes the prefill and says little about the next one.
+                if (!first)
+                    cur_chunk = qwen3_tts_stream::next_chunk(cur_chunk, qwen3_tts_stream::MAX_CHUNK, frames_emitted,
+                                                             overlap_frames, timing);
+                t_chunk = t;
             }
             if (bench) {
                 t_codec += now_ms() - tc;

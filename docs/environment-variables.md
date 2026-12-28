@@ -1497,6 +1497,8 @@ All three optimisation gates are output-equivalent: the per-stage diff reports
 - `CRISPASR_QWEN3_TTS_PROF`
 - `CRISPASR_QWEN3_TTS_RVQ_FAST=0` — search the codebooks for a reference voice with plain loops instead of `core/rvq.h`.
 - `CRISPASR_QWEN3_TTS_SEED`
+- `CRISPASR_QWEN3_TTS_STREAM_FIXED_CHUNK=1` — stream every chunk with 8 codec frames instead of growing to 48
+  when playback allows. The growth follows measured speed, so set this when chunk boundaries must repeat.
 - `CRISPASR_QWEN3_TTS_TALKER_SCHED`
 - `CRISPASR_QWEN3_TTS_VULKAN_CPU=1` — run the talker on CPU when the GPU backend is
   Vulkan (the pre-#337-fix default). The talker runs natively on Vulkan otherwise.

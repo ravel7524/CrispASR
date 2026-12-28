@@ -3492,6 +3492,22 @@ catch_discover_tests(test-voxtral-tts-params
     PROPERTIES LABELS "unit;voxtral-tts"
 )
 
+# ─── test-qwen3-tts-stream — chunk-size rule of the streaming path ───────────
+
+add_executable(test-qwen3-tts-stream
+    test-qwen3-tts-stream.cpp
+)
+target_include_directories(test-qwen3-tts-stream PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+)
+target_link_libraries(test-qwen3-tts-stream PRIVATE
+    Catch2::Catch2WithMain
+)
+catch_discover_tests(test-qwen3-tts-stream
+    TEST_PREFIX "unit::"
+    PROPERTIES LABELS "unit"
+)
+
 # ─── test-qwen3-tts-cv-style — Catch2 unit tests for qwen3_tts_set_cv_style_instruct
 # (issue #91: --instruct silently ignored for CustomVoice models).
 # Exercises null-ctx guards and default-params sanity — no GGUF needed. ─────

@@ -405,13 +405,13 @@ public:
             }
         };
         int n = 0;
-        // chunk_frames=8: the first chunk fires after only 8 AR-generated
+        // chunk_frames=0: the first chunk fires after only 8 AR-generated
         // frames, so time-to-first-audio (~1s) is gated by 8 talker steps, not
-        // the whole clip. overlap_frames=96 > the codec sliding-window (72)
+        // the whole clip; later chunks grow to 48 frames when playback allows. overlap_frames=96 > the codec sliding-window (72)
         // plus the causal upsample-conv receptive field, so each window's
         // emitted tail matches the whole-clip decode (no audible seam; max
         // |diff| ~430/32767 vs whole decode). The cost is re-decoding 96 left-
-        // context frames per 8-frame window; codec decode is cheap relative to
+        // context frames per window; codec decode is cheap relative to
         // the AR loop so end-to-end overhead stays modest. Override via the
         // (chunk_frames, overlap_frames) args for a different latency/quality
         // balance.
@@ -424,7 +424,7 @@ public:
         // interactive latency, not throughput — callers that want minimal total
         // time on Metal should keep stream=false. On CUDA the re-decode overhead
         // is the documented ~15%.
-        float* full = qwen3_tts_synthesize_streaming(ctx_, text.c_str(), 8, 96, trampoline, &cb, &n);
+        float* full = qwen3_tts_synthesize_streaming(ctx_, text.c_str(), 0, 96, trampoline, &cb, &n);
         // The full buffer was already delivered via the callback chunks; free it.
         qwen3_tts_pcm_free(full);
     }

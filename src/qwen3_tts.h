@@ -297,10 +297,11 @@ typedef void (*qwen3_tts_pcm_callback)(const float* pcm, int n_samples, int is_f
 // (and once more with is_final=1 at EOS/end). `chunk_frames` codec frames
 // are decoded per emission; `overlap_frames` already-emitted frames are
 // prepended as left context to avoid window-boundary clicks (their PCM is
-// discarded). Args <= 0 fall back to defaults (chunk_frames=8,
-// overlap_frames=96 — 96 exceeds the codec sliding-window of 72 plus the
-// causal upsample-conv receptive field so each emitted window matches the
-// whole-clip decode). Returns the full concatenated PCM too (caller frees
+// discarded). chunk_frames <= 0 starts with 8 frames and doubles up to 48 when
+// that does not interrupt playback, which decodes less overlap again; a value
+// > 0 is used for every chunk. overlap_frames < 0 falls back to 96, which
+// exceeds the codec sliding-window of 72 plus the causal upsample-conv receptive
+// field so each emitted window matches the whole-clip decode. Returns the full concatenated PCM too (caller frees
 // with qwen3_tts_pcm_free); *out_n_samples is set on success. Returns
 // nullptr on failure.
 float* qwen3_tts_synthesize_streaming(struct qwen3_tts_context* ctx, const char* text, int chunk_frames,
