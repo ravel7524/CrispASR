@@ -318,9 +318,21 @@ bool zac_load(zac_model& m, const char* path, bool use_gpu) {
         if (l.kind == HOST) {
             const float* hp = (const float*)(const void*)tmp.data();
             const std::string nm = name;
-            if (nm == "resample.kernel")
+            if (nm == "resample.kernel") {
                 m.rs_kernel.assign(hp, hp + n);
-            else if (nm == "head.mixer.weight")
+                // Each row is a short windowed sinc in a mostly zero row (about 35 of 770 taps).
+                const int KL = (int)(n / m.rs_new);
+                m.rs_taps.resize((size_t)m.rs_new);
+                for (int i = 0; i < m.rs_new; ++i) {
+                    const float* row = hp + (size_t)i * KL;
+                    int lo = 0, hi = KL;
+                    while (lo < hi && row[lo] == 0.0f)
+                        ++lo;
+                    while (hi > lo && row[hi - 1] == 0.0f)
+                        --hi;
+                    m.rs_taps[i] = {lo, hi};
+                }
+            } else if (nm == "head.mixer.weight")
                 m.mixer.assign(hp, hp + n);
             else if (const int c = res_bias_index(nm); c >= 0) {
                 m.res_cb_bias.resize((size_t)(m.n_codebooks - 1) * m.latent_dim);
@@ -1524,17 +1536,13 @@ static void resample(const zac_model& m, zac_stream& st, bool flush, std::vector
             const int64_t j = x0 + k;
             xw[k] = (j < 0 || j >= st.rs_in) ? 0.0f : st.rs_buf[(size_t)(j - st.rs_base)];
         }
-#if ZAC_CPU_GEMM
-        cblas_sgemv(CblasRowMajor, CblasNoTrans, N, KL, 1.0f, m.rs_kernel.data(), KL, xw.data(), 1, 0.0f, y.data(), 1);
-#else
         for (int i = 0; i < N; ++i) {
             const float* ki = m.rs_kernel.data() + (size_t)i * KL;
             float acc = 0.0f;
-            for (int k = 0; k < KL; ++k)
+            for (int k = m.rs_taps[i].first; k < m.rs_taps[i].second; ++k)
                 acc += ki[k] * xw[k];
             y[i] = acc;
         }
-#endif
         const int64_t emit = flush ? std::min<int64_t>(N, total - n * N) : N;
         audio.insert(audio.end(), y.begin(), y.begin() + emit);
     }
