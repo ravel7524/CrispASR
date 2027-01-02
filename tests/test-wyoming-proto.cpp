@@ -6,76 +6,54 @@
 // to drive a loopback read/write. On Windows, those cases are compiled out
 // (socketpair not available) but the math tests still run.
 
+#include "../examples/cli/wyoming_proto.h"
+
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
-// ---------------------------------------------------------------------------
-// Inline copies of wyoming.cpp pure-math helpers (anon-namespace originals
-// cannot be called from outside the TU, so we replicate them here and test
-// the same invariants).
-// ---------------------------------------------------------------------------
+// Reuse the production helpers from examples/cli/wyoming_proto.h directly so
+// unit tests cannot drift from the server implementation.
+using wyoming_proto::kMaxAudioSamples;
+using wyoming_proto::kMaxPayloadBytes;
+using wyoming_proto::wyoming_append_pcm_chunk;
+using wyoming_proto::wyoming_f32_to_s16;
+using wyoming_proto::wyoming_is_safe_voice_name;
+using wyoming_proto::wyoming_json_get_int;
+using wyoming_proto::wyoming_json_get_string;
+using wyoming_proto::wyoming_merge_data_blob;
+using wyoming_proto::wyoming_parse_header_json;
+using wyoming_proto::wyoming_resample_f32;
+using wyoming_proto::wyoming_s16_to_f32;
+using wyoming_proto::wyoming_validate_audio_format;
 
 static std::vector<float> resample_f32(const float* src, int n_src, int src_rate, int dst_rate) {
-    if (src_rate == dst_rate)
-        return std::vector<float>(src, src + n_src);
-    const int n_dst = (int)((double)n_src * dst_rate / src_rate + 0.5);
-    std::vector<float> out((size_t)n_dst);
-    const double ratio = (double)(n_src - 1) / std::max(n_dst - 1, 1);
-    for (int i = 0; i < n_dst; i++) {
-        double pos = i * ratio;
-        int i0 = (int)pos;
-        int i1 = std::min(i0 + 1, n_src - 1);
-        float alpha = (float)(pos - (double)i0);
-        out[(size_t)i] = src[i0] * (1.0f - alpha) + src[i1] * alpha;
-    }
-    return out;
+    return wyoming_resample_f32(src, n_src, src_rate, dst_rate);
 }
 
 static std::vector<int16_t> f32_to_s16(const float* src, int n) {
-    std::vector<int16_t> out((size_t)n);
-    for (int i = 0; i < n; i++) {
-        float v = src[i];
-        if (v > 1.0f)
-            v = 1.0f;
-        if (v < -1.0f)
-            v = -1.0f;
-        out[(size_t)i] = (int16_t)(v * 32767.0f);
-    }
-    return out;
+    return wyoming_f32_to_s16(src, n);
 }
 
 static std::vector<float> s16_to_f32(const int16_t* src, int n) {
-    std::vector<float> out((size_t)n);
-    for (int i = 0; i < n; i++)
-        out[(size_t)i] = (float)src[i] / 32768.0f;
-    return out;
+    return wyoming_s16_to_f32(src, n);
 }
 
-// Mirror of wyoming.cpp's width=4 (float32) audio-chunk path (H1): average the
-// `ch` interleaved float channels per frame, clamp to [-1,1], scale to int16.
 static std::vector<int16_t> f32_multichannel_to_s16_mono(const float* src, int n_f32, int ch) {
+    std::vector<int16_t> out;
     if (ch < 1)
         ch = 1;
-    const int frames = n_f32 / ch;
-    std::vector<int16_t> out;
-    out.reserve((size_t)frames);
-    for (int i = 0; i < frames; i++) {
-        float acc = 0.0f;
-        for (int c = 0; c < ch; c++)
-            acc += src[i * ch + c];
-        acc /= (float)ch;
-        if (acc > 1.0f)
-            acc = 1.0f;
-        if (acc < -1.0f)
-            acc = -1.0f;
-        out.push_back((int16_t)(acc * 32767.0f));
-    }
+    wyoming_append_pcm_chunk(out, reinterpret_cast<const uint8_t*>(src),
+                             static_cast<size_t>(n_f32) * sizeof(float), 4, ch);
     return out;
 }
 
@@ -460,3 +438,177 @@ TEST_CASE("Wyoming data_length — empty data (describe) needs no blob", "[unit]
 }
 
 #endif // !_WIN32
+
+// ---------------------------------------------------------------------------
+// CA2S05 hardening unit tests: JSON validation, bounds, PCM safety, voice names
+// ---------------------------------------------------------------------------
+
+TEST_CASE("Wyoming JSON header validation rejects malformed types and framing", "[unit][wyoming]") {
+    std::string type;
+    nlohmann::json data;
+    int data_len = 0;
+    int payload_len = 0;
+
+    // Non-object roots and invalid JSON
+    REQUIRE_FALSE(wyoming_parse_header_json("", type, data, data_len, payload_len));
+    REQUIRE_FALSE(wyoming_parse_header_json("[]", type, data, data_len, payload_len));
+    REQUIRE_FALSE(wyoming_parse_header_json("42", type, data, data_len, payload_len));
+    REQUIRE_FALSE(wyoming_parse_header_json("\"str\"", type, data, data_len, payload_len));
+    REQUIRE_FALSE(wyoming_parse_header_json("{broken", type, data, data_len, payload_len));
+    REQUIRE_FALSE(wyoming_parse_header_json("{\"type\":123}", type, data, data_len, payload_len));
+    REQUIRE_FALSE(wyoming_parse_header_json("{\"type\":\"\"}", type, data, data_len, payload_len));
+
+    // Malformed / out-of-range payload_length and data_length
+    REQUIRE_FALSE(wyoming_parse_header_json("{\"type\":\"audio-chunk\",\"payload_length\":-1}", type, data,
+                                            data_len, payload_len));
+    REQUIRE_FALSE(wyoming_parse_header_json("{\"type\":\"audio-chunk\",\"payload_length\":\"10\"}", type, data,
+                                            data_len, payload_len));
+    REQUIRE_FALSE(wyoming_parse_header_json("{\"type\":\"audio-chunk\",\"payload_length\":16777217}", type, data,
+                                            data_len, payload_len));
+    REQUIRE_FALSE(wyoming_parse_header_json("{\"type\":\"audio-chunk\",\"data_length\":-5}", type, data, data_len,
+                                            payload_len));
+    REQUIRE_FALSE(wyoming_parse_header_json("{\"type\":\"audio-chunk\",\"data_length\":null}", type, data, data_len,
+                                            payload_len));
+    REQUIRE_FALSE(wyoming_parse_header_json("{\"type\":\"audio-chunk\",\"data_length\":16777217}", type, data,
+                                            data_len, payload_len));
+
+    // Non-object inline data falls back safely to an empty object
+    REQUIRE(wyoming_parse_header_json("{\"type\":\"describe\",\"data\":123}", type, data, data_len, payload_len));
+    REQUIRE(type == "describe");
+    REQUIRE(data.is_object());
+    REQUIRE(data.empty());
+
+    // Valid framing
+    REQUIRE(wyoming_parse_header_json("{\"type\":\"audio-start\",\"data\":{\"rate\":16000},\"data_length\":0,"
+                                      "\"payload_length\":16}",
+                                      type, data, data_len, payload_len));
+    REQUIRE(type == "audio-start");
+    REQUIRE(data_len == 0);
+    REQUIRE(payload_len == 16);
+
+    // Data blob merge rejects non-objects and preserves inline keys on valid objects
+    REQUIRE_FALSE(wyoming_merge_data_blob(data, "[]"));
+    REQUIRE_FALSE(wyoming_merge_data_blob(data, "null"));
+    REQUIRE_FALSE(wyoming_merge_data_blob(data, "{bad"));
+    REQUIRE(wyoming_merge_data_blob(data, "{\"width\":2,\"channels\":1}"));
+    REQUIRE(wyoming_json_get_int(data, "rate", 0) == 16000);
+    REQUIRE(wyoming_json_get_int(data, "width", 0) == 2);
+}
+
+TEST_CASE("Wyoming JSON getters reject wrong types and 64-bit integer overflow", "[unit][wyoming]") {
+    nlohmann::json obj = {
+        {"rate_null", nullptr},
+        {"lang_int", 123},
+        {"text_bool", false},
+        {"voice_int", 42},
+        {"big_u64", uint64_t(1) << 40},
+        {"max_i64", INT64_MAX},
+        {"min_i64", INT64_MIN},
+        {"neg_ok", -12},
+        {"float_val", 16000.5},
+        {"ok_str", "en"},
+    };
+
+    bool ok = true;
+    REQUIRE(wyoming_json_get_int(obj, "rate_null", 16000, &ok) == 16000);
+    REQUIRE_FALSE(ok);
+    REQUIRE(wyoming_json_get_int(obj, "big_u64", 16000, &ok) == 16000);
+    REQUIRE_FALSE(ok);
+    REQUIRE(wyoming_json_get_int(obj, "max_i64", 16000, &ok) == 16000);
+    REQUIRE_FALSE(ok);
+    REQUIRE(wyoming_json_get_int(obj, "min_i64", 16000, &ok) == 16000);
+    REQUIRE_FALSE(ok);
+    REQUIRE(wyoming_json_get_int(obj, "float_val", 16000, &ok) == 16000);
+    REQUIRE_FALSE(ok);
+    REQUIRE(wyoming_json_get_int(obj, "neg_ok", 0, &ok) == -12);
+    REQUIRE(ok);
+    REQUIRE(wyoming_json_get_int(obj, "absent", 2, &ok) == 2);
+    REQUIRE(ok);
+
+    REQUIRE(wyoming_json_get_string(obj, "lang_int", "fallback") == "fallback");
+    REQUIRE(wyoming_json_get_string(obj, "text_bool", "fallback") == "fallback");
+    REQUIRE(wyoming_json_get_string(obj, "voice_int", "fallback") == "fallback");
+    REQUIRE(wyoming_json_get_string(obj, "ok_str", "fallback") == "en");
+}
+
+TEST_CASE("Wyoming audio format and resampler bounds prevent OOM and UB", "[unit][wyoming]") {
+    REQUIRE(wyoming_validate_audio_format(16000, 2, 1));
+    REQUIRE(wyoming_validate_audio_format(48000, 4, 8));
+    REQUIRE_FALSE(wyoming_validate_audio_format(0, 2, 1));
+    REQUIRE_FALSE(wyoming_validate_audio_format(-16000, 2, 1));
+    REQUIRE_FALSE(wyoming_validate_audio_format(1, 2, 1));
+    REQUIRE_FALSE(wyoming_validate_audio_format(400000, 2, 1));
+    REQUIRE_FALSE(wyoming_validate_audio_format(16000, 3, 1));
+    REQUIRE_FALSE(wyoming_validate_audio_format(16000, 2, 0));
+    REQUIRE_FALSE(wyoming_validate_audio_format(16000, 2, 9));
+
+    float src[4] = {0.1f, 0.2f, 0.3f, 0.4f};
+    REQUIRE(wyoming_resample_f32(nullptr, 4, 16000, 16000).empty());
+    REQUIRE(wyoming_resample_f32(src, 0, 16000, 16000).empty());
+    REQUIRE(wyoming_resample_f32(src, -1, 16000, 16000).empty());
+    REQUIRE(wyoming_resample_f32(src, 4, 0, 16000).empty());
+    REQUIRE(wyoming_resample_f32(src, 4, -8000, 16000).empty());
+    REQUIRE(wyoming_resample_f32(src, 4, 16000, 0).empty());
+    // 1 Hz -> 16 kHz (16000x > kMaxResampleFactor=64) must be rejected cleanly
+    REQUIRE(wyoming_resample_f32(src, 4, 1, 16000).empty());
+    // Explicit sample cap enforced
+    REQUIRE(wyoming_resample_f32(src, 4, 16000, 32000, /*max_samples=*/4).empty());
+}
+
+TEST_CASE("Wyoming PCM chunk append handles N-channel, unaligned, non-finite, and cap", "[unit][wyoming]") {
+    // 4-channel int16 downmix at an unaligned byte offset
+    int16_t frame4[4] = {1000, 2000, 3000, 4000};
+    std::vector<uint8_t> unaligned_s16(1 + sizeof(frame4), 0xAA);
+    std::memcpy(unaligned_s16.data() + 1, frame4, sizeof(frame4));
+    std::vector<int16_t> dst;
+    REQUIRE(wyoming_append_pcm_chunk(dst, unaligned_s16.data() + 1, sizeof(frame4), 2, 4));
+    REQUIRE(dst.size() == 1);
+    REQUIRE(dst[0] == 2500);
+
+    // 4-channel float32 downmix with NaN, Inf, -Inf, and FLT_MAX at unaligned offset
+    float f4[4] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                   -std::numeric_limits<float>::infinity(), FLT_MAX};
+    std::vector<uint8_t> unaligned_f32(1 + sizeof(f4), 0xBB);
+    std::memcpy(unaligned_f32.data() + 1, f4, sizeof(f4));
+    dst.clear();
+    REQUIRE(wyoming_append_pcm_chunk(dst, unaligned_f32.data() + 1, sizeof(f4), 4, 4));
+    REQUIRE(dst.size() == 1);
+    REQUIRE(dst[0] == 32767);
+
+    // Non-finite f32_to_s16 clamping (no UBSan float-cast-overflow)
+    float special[4] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -FLT_MAX,
+                        FLT_MAX};
+    auto s16 = wyoming_f32_to_s16(special, 4);
+    REQUIRE(s16.size() == 4);
+    REQUIRE(s16[0] == 0);
+    REQUIRE(s16[1] == 0);
+    REQUIRE(s16[2] == -32767);
+    REQUIRE(s16[3] == 32767);
+
+    // Cumulative sample cap enforcement
+    std::vector<int16_t> bounded;
+    int16_t three[3] = {1, 2, 3};
+    REQUIRE(wyoming_append_pcm_chunk(bounded, reinterpret_cast<const uint8_t*>(three), sizeof(three), 2, 1, 4));
+    REQUIRE_FALSE(wyoming_append_pcm_chunk(bounded, reinterpret_cast<const uint8_t*>(three), sizeof(three), 2, 1, 4));
+    REQUIRE(bounded.size() == 3);
+}
+
+TEST_CASE("Wyoming voice-name safety blocks traversal and keeps valid names", "[unit][wyoming]") {
+    REQUIRE(wyoming_is_safe_voice_name(""));
+    REQUIRE(wyoming_is_safe_voice_name("default"));
+    REQUIRE(wyoming_is_safe_voice_name("cloned_voice"));
+    REQUIRE(wyoming_is_safe_voice_name("af_heart"));
+    REQUIRE(wyoming_is_safe_voice_name("victim.wav"));
+
+    REQUIRE_FALSE(wyoming_is_safe_voice_name("."));
+    REQUIRE_FALSE(wyoming_is_safe_voice_name(".."));
+    REQUIRE_FALSE(wyoming_is_safe_voice_name("../secret.wav"));
+    REQUIRE_FALSE(wyoming_is_safe_voice_name("/etc/passwd"));
+    REQUIRE_FALSE(wyoming_is_safe_voice_name("~/ref.wav"));
+    REQUIRE_FALSE(wyoming_is_safe_voice_name("subdir/a.wav"));
+    REQUIRE_FALSE(wyoming_is_safe_voice_name("a\\b.wav"));
+    REQUIRE_FALSE(wyoming_is_safe_voice_name("C:a.wav"));
+    REQUIRE_FALSE(wyoming_is_safe_voice_name("bad\nvoice"));
+    const std::string with_nul("bad\0voice", 9);
+    REQUIRE_FALSE(wyoming_is_safe_voice_name(with_nul));
+}

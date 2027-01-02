@@ -366,11 +366,19 @@ def main():
             print("  SKIP: needs the `gguf` python package + a kokoro-voice-*.gguf")
         else:
             proc, _ = start_server(binary, model, 10410, 10411,
-                                   ["--no-prints", "--i-have-rights", "test: my own voice"])
+                                   ["--no-prints", "--voice-dir", tmp,
+                                    "--i-have-rights", "test: my own voice"])
             if not proc:
                 print("ERROR: consent server did not start")
                 return 2
-            clone_pcm = wyoming_synthesize(10411, TEXT, voice=pack)
+            abs_refused = wyoming_synthesize(10411, TEXT, voice=pack)
+            if abs_refused:
+                print(f"  x absolute voice path was not refused ({len(abs_refused)} samples)")
+                failed += 1
+            else:
+                print("  ok absolute voice path refused")
+                passed += 1
+            clone_pcm = wyoming_synthesize(10411, TEXT, voice="cloned_voice")
             if not clone_pcm:
                 print("  x consented clone returned no audio")
                 failed += 1
