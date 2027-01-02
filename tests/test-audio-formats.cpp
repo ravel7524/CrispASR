@@ -29,6 +29,7 @@ extern "C" void crispasr_audio_free(float* pcm);
 // Header-only WAV reader used directly by the indextts/voxcpm2 --voice paths
 // (crispasr_audio_load routes WAV through miniaudio, not this), so its own
 // malicious-size clamp needs a direct test.
+#include "core/mp4_box.h"
 #include "core/wav_reader.h"
 
 // setenv/unsetenv are POSIX; MSVC and MinGW need the shim.
@@ -765,4 +766,551 @@ TEST_CASE("crispasr_audio_load bounds resample amplification", "[audio][unit]") 
 
     unsetenv("CRISPASR_MAX_DECODED_FRAMES");
     std::remove(path);
+}
+
+// -- CA2S07 hardening regressions --------------------------------------------
+
+static void write_bytes_file(const char* path, const std::vector<uint8_t>& bytes) {
+    FILE* f = std::fopen(path, "wb");
+    REQUIRE(f != nullptr);
+    REQUIRE(std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size());
+    std::fclose(f);
+}
+
+static std::vector<uint8_t> read_bytes_file(const char* path) {
+    FILE* f = std::fopen(path, "rb");
+    REQUIRE(f != nullptr);
+    std::fseek(f, 0, SEEK_END);
+    long n = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    REQUIRE(n > 0);
+    std::vector<uint8_t> buf((size_t)n);
+    REQUIRE(std::fread(buf.data(), 1, buf.size(), f) == buf.size());
+    std::fclose(f);
+    return buf;
+}
+
+static void append_be32(std::vector<uint8_t>& b, uint32_t v) {
+    b.push_back((uint8_t)(v >> 24));
+    b.push_back((uint8_t)(v >> 16));
+    b.push_back((uint8_t)(v >> 8));
+    b.push_back((uint8_t)v);
+}
+
+static void append_be64(std::vector<uint8_t>& b, uint64_t v) {
+    for (int i = 7; i >= 0; --i)
+        b.push_back((uint8_t)(v >> (i * 8)));
+}
+
+static void append_ebml_vint_8(std::vector<uint8_t>& out, uint64_t val) {
+    out.push_back((uint8_t)(0x01u | ((val >> 56) & 0x00u)));
+    for (int i = 6; i >= 0; --i)
+        out.push_back((uint8_t)((val >> (i * 8)) & 0xFFu));
+}
+
+static void append_ebml_id(std::vector<uint8_t>& out, uint32_t id) {
+    if (id <= 0xFFu) {
+        out.push_back((uint8_t)id);
+    } else if (id <= 0xFFFFu) {
+        out.push_back((uint8_t)(id >> 8));
+        out.push_back((uint8_t)id);
+    } else if (id <= 0xFFFFFFu) {
+        out.push_back((uint8_t)(id >> 16));
+        out.push_back((uint8_t)(id >> 8));
+        out.push_back((uint8_t)id);
+    } else {
+        append_be32(out, id);
+    }
+}
+
+static bool read_ebml_id_at(const std::vector<uint8_t>& d, size_t& pos, uint32_t& id) {
+    if (pos >= d.size() || d[pos] == 0)
+        return false;
+    uint8_t first = d[pos];
+    int len = 0;
+    uint8_t mask = 0x80;
+    while (len < 4 && !(first & mask)) {
+        mask >>= 1;
+        ++len;
+    }
+    ++len;
+    if (pos + (size_t)len > d.size())
+        return false;
+    id = first;
+    for (int i = 1; i < len; ++i)
+        id = (id << 8) | d[pos + (size_t)i];
+    pos += (size_t)len;
+    return true;
+}
+
+static bool read_ebml_vint_at(const std::vector<uint8_t>& d, size_t& pos, uint64_t& val, bool& unknown) {
+    unknown = false;
+    if (pos >= d.size() || d[pos] == 0)
+        return false;
+    uint8_t first = d[pos];
+    int len = 0;
+    uint8_t mask = 0x80;
+    while (len < 8 && !(first & mask)) {
+        mask >>= 1;
+        ++len;
+    }
+    ++len;
+    if (pos + (size_t)len > d.size())
+        return false;
+    val = first & (uint8_t)(mask - 1u);
+    for (int i = 1; i < len; ++i)
+        val = (val << 8) | d[pos + (size_t)i];
+    pos += (size_t)len;
+    const uint64_t all_ones = (len >= 9) ? UINT64_MAX : ((1ULL << (7 * len)) - 1ULL);
+    unknown = (val == all_ones);
+    return true;
+}
+
+static void append_xiph_len(std::vector<uint8_t>& out, size_t len) {
+    while (len >= 255) {
+        out.push_back(255);
+        len -= 255;
+    }
+    out.push_back((uint8_t)len);
+}
+
+// Rebuilds a WebM/Vorbis file with an optional override for the Vorbis comment
+// packet size (padded with valid zero-length comment entries) and/or the
+// identification header sample_rate.
+static std::vector<uint8_t> rebuild_vorbis_webm(const std::vector<uint8_t>& src,
+                                                size_t comment_target_len,
+                                                uint32_t override_sample_rate) {
+    size_t pos = 0;
+    uint32_t ebml_id = 0;
+    uint64_t ebml_sz = 0;
+    bool unk = false;
+    REQUIRE(read_ebml_id_at(src, pos, ebml_id));
+    REQUIRE(ebml_id == 0x1A45DFA3u);
+    REQUIRE(read_ebml_vint_at(src, pos, ebml_sz, unk));
+    const size_t ebml_hdr_end = pos + (size_t)ebml_sz;
+
+    pos = ebml_hdr_end;
+    uint32_t seg_id = 0;
+    uint64_t seg_sz = 0;
+    REQUIRE(read_ebml_id_at(src, pos, seg_id));
+    REQUIRE(seg_id == 0x18538067u);
+    REQUIRE(read_ebml_vint_at(src, pos, seg_sz, unk));
+    const size_t seg_body_start = pos;
+    const size_t seg_end = unk ? src.size() : std::min(src.size(), seg_body_start + (size_t)seg_sz);
+
+    // Locate Tracks element and extract its body, rewriting CodecPrivate (0x63A2).
+    std::vector<uint8_t> new_seg_body;
+    bool patched = false;
+    while (pos < seg_end) {
+        const size_t elem_start = pos;
+        uint32_t id = 0;
+        uint64_t sz = 0;
+        if (!read_ebml_id_at(src, pos, id) || !read_ebml_vint_at(src, pos, sz, unk))
+            break;
+        const size_t elem_end = unk ? seg_end : std::min(seg_end, pos + (size_t)sz);
+        if (id == 0x1654AE6Bu) { // Tracks
+            std::vector<uint8_t> new_tracks_body;
+            size_t tp = pos;
+            while (tp < elem_end) {
+                const size_t te_start = tp;
+                uint32_t tid = 0;
+                uint64_t tsz = 0;
+                if (!read_ebml_id_at(src, tp, tid) || !read_ebml_vint_at(src, tp, tsz, unk))
+                    break;
+                const size_t te_end = unk ? elem_end : std::min(elem_end, tp + (size_t)tsz);
+                if (tid == 0xAEu) { // TrackEntry
+                    std::vector<uint8_t> new_te_body;
+                    size_t ep = tp;
+                    while (ep < te_end) {
+                        const size_t ce_start = ep;
+                        uint32_t cid = 0;
+                        uint64_t csz = 0;
+                        if (!read_ebml_id_at(src, ep, cid) || !read_ebml_vint_at(src, ep, csz, unk))
+                            break;
+                        const size_t ce_end = unk ? te_end : std::min(te_end, ep + (size_t)csz);
+                        if (cid == 0x63A2u) { // CodecPrivate
+                            REQUIRE(ce_end - ep >= 3);
+                            const uint8_t* cp = src.data() + ep;
+                            const size_t cp_sz = ce_end - ep;
+                            REQUIRE(cp[0] == 2);
+                            size_t xp = 1;
+                            size_t hs[3] = {};
+                            for (int h = 0; h < 2; ++h) {
+                                while (xp < cp_sz) {
+                                    uint8_t b = cp[xp++];
+                                    hs[h] += b;
+                                    if (b < 255)
+                                        break;
+                                }
+                            }
+                            REQUIRE(xp + hs[0] + hs[1] <= cp_sz);
+                            hs[2] = cp_sz - xp - hs[0] - hs[1];
+                            std::vector<uint8_t> h0(cp + xp, cp + xp + hs[0]);
+                            std::vector<uint8_t> h1(cp + xp + hs[0], cp + xp + hs[0] + hs[1]);
+                            std::vector<uint8_t> h2(cp + xp + hs[0] + hs[1], cp + cp_sz);
+
+                            if (override_sample_rate != 0 && h0.size() >= 16) {
+                                h0[12] = (uint8_t)(override_sample_rate & 0xFFu);
+                                h0[13] = (uint8_t)((override_sample_rate >> 8) & 0xFFu);
+                                h0[14] = (uint8_t)((override_sample_rate >> 16) & 0xFFu);
+                                h0[15] = (uint8_t)((override_sample_rate >> 24) & 0xFFu);
+                            }
+                            if (comment_target_len > 0) {
+                                REQUIRE(comment_target_len >= h1.size());
+                                h1.resize(comment_target_len, 0);
+                            }
+
+                            std::vector<uint8_t> new_cp;
+                            new_cp.push_back(2);
+                            append_xiph_len(new_cp, h0.size());
+                            append_xiph_len(new_cp, h1.size());
+                            new_cp.insert(new_cp.end(), h0.begin(), h0.end());
+                            new_cp.insert(new_cp.end(), h1.begin(), h1.end());
+                            new_cp.insert(new_cp.end(), h2.begin(), h2.end());
+
+                            append_ebml_id(new_te_body, cid);
+                            append_ebml_vint_8(new_te_body, new_cp.size());
+                            new_te_body.insert(new_te_body.end(), new_cp.begin(), new_cp.end());
+                            patched = true;
+                        } else {
+                            new_te_body.insert(new_te_body.end(), src.begin() + (ptrdiff_t)ce_start,
+                                               src.begin() + (ptrdiff_t)ce_end);
+                        }
+                        ep = ce_end;
+                    }
+                    append_ebml_id(new_tracks_body, tid);
+                    append_ebml_vint_8(new_tracks_body, new_te_body.size());
+                    new_tracks_body.insert(new_tracks_body.end(), new_te_body.begin(), new_te_body.end());
+                } else {
+                    new_tracks_body.insert(new_tracks_body.end(), src.begin() + (ptrdiff_t)te_start,
+                                           src.begin() + (ptrdiff_t)te_end);
+                }
+                tp = te_end;
+            }
+            append_ebml_id(new_seg_body, id);
+            append_ebml_vint_8(new_seg_body, new_tracks_body.size());
+            new_seg_body.insert(new_seg_body.end(), new_tracks_body.begin(), new_tracks_body.end());
+        } else {
+            new_seg_body.insert(new_seg_body.end(), src.begin() + (ptrdiff_t)elem_start,
+                                src.begin() + (ptrdiff_t)elem_end);
+        }
+        pos = elem_end;
+    }
+    REQUIRE(patched);
+
+    std::vector<uint8_t> out;
+    out.insert(out.end(), src.begin(), src.begin() + (ptrdiff_t)ebml_hdr_end);
+    append_ebml_id(out, 0x18538067u);
+    append_ebml_vint_8(out, new_seg_body.size());
+    out.insert(out.end(), new_seg_body.begin(), new_seg_body.end());
+    return out;
+}
+
+TEST_CASE("Sun AU bounds resample amplification and validates channels", "[audio][unit][au]") {
+    auto make_au = [](uint32_t sample_rate, uint32_t channels, uint32_t n_frames, uint32_t encoding) {
+        std::vector<uint8_t> b;
+        append_be32(b, 0x2e736e64u); // ".snd"
+        append_be32(b, 24);          // data_offset
+        const uint32_t payload = n_frames * channels;
+        append_be32(b, payload);
+        append_be32(b, encoding); // 1 = ulaw, 2 = int8
+        append_be32(b, sample_rate);
+        append_be32(b, channels);
+        for (uint32_t i = 0; i < payload; ++i)
+            b.push_back((uint8_t)(i & 0x7Fu));
+        return b;
+    };
+
+    const char* path = "crispasr_au_ca2s07_tmp.au";
+    unsetenv("CRISPASR_MAX_DECODED_FRAMES");
+
+    SECTION("positive control: 2000-byte AU at 16000 Hz decodes 2000 frames") {
+        write_bytes_file(path, make_au(16000, 1, 2000, 1));
+        float* pcm = nullptr;
+        int samples = 0, rate = 0;
+        const int rc = crispasr_audio_load(path, &pcm, &samples, &rate);
+        REQUIRE(rc == 0);
+        REQUIRE(pcm != nullptr);
+        CHECK(rate == 16000);
+        CHECK(samples == 2000);
+        crispasr_audio_free(pcm);
+    }
+
+    SECTION("identical AU bytes at 1 Hz return -3 on mono and stereo loaders") {
+        write_bytes_file(path, make_au(1, 1, 2000, 1));
+        float* pcm = nullptr;
+        int samples = 0, rate = 0;
+        const int rc = crispasr_audio_load(path, &pcm, &samples, &rate);
+        CHECK(rc == -3);
+        CHECK(pcm == nullptr);
+
+        float* left = nullptr;
+        float* right = nullptr;
+        int ch = 0;
+        const int rc_st = crispasr_audio_load_stereo(path, &left, &right, &samples, &rate, &ch);
+        CHECK(rc_st == -3);
+        CHECK(left == nullptr);
+        CHECK(right == nullptr);
+    }
+
+    SECTION("CRISPASR_MAX_DECODED_FRAMES=1000 rejects 2000-frame AU with -3") {
+        write_bytes_file(path, make_au(16000, 1, 2000, 1));
+        setenv("CRISPASR_MAX_DECODED_FRAMES", "1000", 1);
+        float* pcm = nullptr;
+        int samples = 0, rate = 0;
+        const int rc = crispasr_audio_load(path, &pcm, &samples, &rate);
+        unsetenv("CRISPASR_MAX_DECODED_FRAMES");
+        CHECK(rc == -3);
+        CHECK(pcm == nullptr);
+    }
+
+    SECTION("huge channel count (0x40000001) is cleanly rejected") {
+        std::vector<uint8_t> b;
+        append_be32(b, 0x2e736e64u);
+        append_be32(b, 24);
+        append_be32(b, 4);
+        append_be32(b, 1);           // ulaw (1 byte/sample)
+        append_be32(b, 16000);
+        append_be32(b, 0x40000001u); // wraps frame_size on 32-bit
+        for (int i = 0; i < 4; ++i)
+            b.push_back(0x7Fu);
+        write_bytes_file(path, b);
+
+        float* pcm = nullptr;
+        int samples = 0, rate = 0;
+        const int rc = crispasr_audio_load(path, &pcm, &samples, &rate);
+        CHECK(rc != 0);
+        CHECK(pcm == nullptr);
+    }
+
+    SECTION("stereo AU decodes cleanly via stereo loader") {
+        write_bytes_file(path, make_au(16000, 2, 1000, 1));
+        float* left = nullptr;
+        float* right = nullptr;
+        int samples = 0, rate = 0, ch = 0;
+        const int rc = crispasr_audio_load_stereo(path, &left, &right, &samples, &rate, &ch);
+        REQUIRE(rc == 0);
+        REQUIRE(left != nullptr);
+        REQUIRE(right != nullptr);
+        CHECK(rate == 16000);
+        CHECK(ch == 2);
+        CHECK(samples == 1000);
+        crispasr_audio_free(left);
+        crispasr_audio_free(right);
+    }
+
+    unsetenv("CRISPASR_MAX_DECODED_FRAMES");
+    std::remove(path);
+}
+
+TEST_CASE("WebM/Vorbis handles multi-page comment headers and bounds 1 Hz", "[audio][unit][webm]") {
+    const auto src = read_bytes_file(sample("jfk-vorbis.webm").c_str());
+    auto ref = load_ref();
+    const char* path = "crispasr_vorbis_ca2s07_tmp.webm";
+    unsetenv("CRISPASR_MAX_DECODED_FRAMES");
+
+    for (size_t hdr_len : {size_t(65025), size_t(66000)}) {
+        DYNAMIC_SECTION("multi-page comment header length " << hdr_len) {
+            write_bytes_file(path, rebuild_vorbis_webm(src, hdr_len, 0));
+            float* pcm = nullptr;
+            int samples = 0, rate = 0;
+            const int rc = crispasr_audio_load(path, &pcm, &samples, &rate);
+            REQUIRE(rc == 0);
+            REQUIRE(pcm != nullptr);
+            CHECK(rate == 16000);
+            double cc = cross_correlation(ref.pcm, ref.samples, pcm, samples);
+            INFO("multi-page WebM/Vorbis cc=" << cc);
+            CHECK(cc > 0.70);
+            crispasr_audio_free(pcm);
+        }
+    }
+
+    SECTION("positive control: Vorbis id header sample_rate=16000 decodes") {
+        write_bytes_file(path, rebuild_vorbis_webm(src, 0, 16000));
+        float* pcm = nullptr;
+        int samples = 0, rate = 0;
+        const int rc = crispasr_audio_load(path, &pcm, &samples, &rate);
+        REQUIRE(rc == 0);
+        REQUIRE(pcm != nullptr);
+        CHECK(rate == 16000);
+        crispasr_audio_free(pcm);
+    }
+
+    SECTION("negative: Vorbis id header sample_rate=1 is rejected with -3") {
+        write_bytes_file(path, rebuild_vorbis_webm(src, 0, 1));
+        float* pcm = nullptr;
+        int samples = 0, rate = 0;
+        const int rc = crispasr_audio_load(path, &pcm, &samples, &rate);
+        CHECK(rc == -3);
+        CHECK(pcm == nullptr);
+    }
+
+    unsetenv("CRISPASR_MAX_DECODED_FRAMES");
+    std::remove(path);
+}
+
+TEST_CASE("CRISPASR_MAX_DECODED_FRAMES propagates -3 on ADTS, OggOpus, and WebM", "[audio][unit]") {
+    setenv("CRISPASR_MAX_DECODED_FRAMES", "1000", 1);
+
+    SECTION("ADTS AAC mono and stereo") {
+        float* pcm = nullptr;
+        int samples = 0, rate = 0;
+        CHECK(crispasr_audio_load(sample("jfk.aac").c_str(), &pcm, &samples, &rate) == -3);
+        CHECK(pcm == nullptr);
+
+        float *l = nullptr, *r = nullptr;
+        int ch = 0;
+        CHECK(crispasr_audio_load_stereo(sample("jfk.aac").c_str(), &l, &r, &samples, &rate, &ch) == -3);
+        CHECK(l == nullptr);
+        CHECK(r == nullptr);
+    }
+
+    SECTION("Ogg Opus mono and stereo") {
+        float* pcm = nullptr;
+        int samples = 0, rate = 0;
+        CHECK(crispasr_audio_load(sample("jfk.opus").c_str(), &pcm, &samples, &rate) == -3);
+        CHECK(pcm == nullptr);
+
+        float *l = nullptr, *r = nullptr;
+        int ch = 0;
+        CHECK(crispasr_audio_load_stereo(sample("jfk.opus").c_str(), &l, &r, &samples, &rate, &ch) == -3);
+        CHECK(l == nullptr);
+        CHECK(r == nullptr);
+    }
+
+    SECTION("WebM Opus mono and stereo") {
+        float* pcm = nullptr;
+        int samples = 0, rate = 0;
+        CHECK(crispasr_audio_load(sample("jfk.webm").c_str(), &pcm, &samples, &rate) == -3);
+        CHECK(pcm == nullptr);
+
+        float *l = nullptr, *r = nullptr;
+        int ch = 0;
+        CHECK(crispasr_audio_load_stereo(sample("jfk.webm").c_str(), &l, &r, &samples, &rate, &ch) == -3);
+        CHECK(l == nullptr);
+        CHECK(r == nullptr);
+    }
+
+    unsetenv("CRISPASR_MAX_DECODED_FRAMES");
+}
+
+TEST_CASE("crispasr_audio_load survives MP4 64-bit box wrap and esds underflow", "[audio][unit]") {
+    auto box = [](const char* type, const std::vector<uint8_t>& payload) {
+        std::vector<uint8_t> b;
+        append_be32(b, 8u + (uint32_t)payload.size());
+        for (int i = 0; i < 4; ++i)
+            b.push_back((uint8_t)type[i]);
+        b.insert(b.end(), payload.begin(), payload.end());
+        return b;
+    };
+    auto ext_box = [](const char* type, uint64_t claimed_size, const std::vector<uint8_t>& payload) {
+        std::vector<uint8_t> b;
+        append_be32(b, 1u);
+        for (int i = 0; i < 4; ++i)
+            b.push_back((uint8_t)type[i]);
+        append_be64(b, claimed_size);
+        b.insert(b.end(), payload.begin(), payload.end());
+        return b;
+    };
+
+    const char* path = "crispasr_mp4_ca2s07_tmp.m4a";
+
+    SECTION("ftyp + moov with mp4a containing esds(sz32=1, size=8)") {
+        std::vector<uint8_t> esds_bad = ext_box("esds", 8u, {});
+        std::vector<uint8_t> mp4a_p(28, 0);
+        mp4a_p.insert(mp4a_p.end(), esds_bad.begin(), esds_bad.end());
+        auto mp4a = box("mp4a", mp4a_p);
+        std::vector<uint8_t> stsd_body(8, 0);
+        stsd_body[7] = 1; // entry_count = 1
+        stsd_body.insert(stsd_body.end(), mp4a.begin(), mp4a.end());
+
+        std::vector<uint8_t> hdlr_p(12, 0);
+        hdlr_p[8] = 's'; hdlr_p[9] = 'o'; hdlr_p[10] = 'u'; hdlr_p[11] = 'n';
+
+        auto stbl = box("stbl", box("stsd", stsd_body));
+        auto minf = box("minf", stbl);
+        std::vector<uint8_t> mdia_p = box("hdlr", hdlr_p);
+        mdia_p.insert(mdia_p.end(), minf.begin(), minf.end());
+        auto moov = box("moov", box("trak", box("mdia", mdia_p)));
+        auto ftyp = box("ftyp", {'M', '4', 'A', ' ', 'i', 's', 'o', 'm'});
+
+        std::vector<uint8_t> file;
+        file.insert(file.end(), ftyp.begin(), ftyp.end());
+        file.insert(file.end(), moov.begin(), moov.end());
+        write_bytes_file(path, file);
+
+        float* pcm = nullptr;
+        int n = 0, sr = 0;
+        const int rc = crispasr_audio_load(path, &pcm, &n, &sr);
+        CHECK(rc != 0);
+        CHECK(pcm == nullptr);
+    }
+
+    SECTION("ftyp + 64-bit wrap box (size = UINT64_MAX - pos + 1)") {
+        auto ftyp = box("ftyp", {'M', '4', 'A', ' ', 'i', 's', 'o', 'm'});
+        const uint64_t wrap_size = UINT64_MAX - (uint64_t)ftyp.size() + 1u;
+        auto wrap = ext_box("moov", wrap_size, {});
+        std::vector<uint8_t> file;
+        file.insert(file.end(), ftyp.begin(), ftyp.end());
+        file.insert(file.end(), wrap.begin(), wrap.end());
+        write_bytes_file(path, file);
+
+        float* pcm = nullptr;
+        int n = 0, sr = 0;
+        const int rc = crispasr_audio_load(path, &pcm, &n, &sr);
+        CHECK(rc != 0);
+        CHECK(pcm == nullptr);
+    }
+
+    std::remove(path);
+}
+
+TEST_CASE("crispasr::core::mp4_read_box rejects 64-bit wrap and underflow", "[audio][unit]") {
+    auto ext_box = [](const char* type, uint64_t claimed_size, const std::vector<uint8_t>& payload) {
+        std::vector<uint8_t> b;
+        append_be32(b, 1u);
+        for (int i = 0; i < 4; ++i)
+            b.push_back((uint8_t)type[i]);
+        append_be64(b, claimed_size);
+        b.insert(b.end(), payload.begin(), payload.end());
+        return b;
+    };
+
+    crispasr::core::MP4Box box;
+
+    // 64-bit wrap: pos + size wraps to 0
+    {
+        const std::vector<uint8_t> prefix(12, 0);
+        auto b = prefix;
+        const auto wrap = ext_box("moov", UINT64_MAX - (uint64_t)prefix.size() + 1u, {});
+        b.insert(b.end(), wrap.begin(), wrap.end());
+        CHECK_FALSE(crispasr::core::mp4_read_box(b.data(), b.size(), prefix.size(), box));
+    }
+
+    // 64-bit extended box with size < 16-byte header (8..15) would underflow payload length
+    for (uint64_t bad_sz : {uint64_t(0), uint64_t(8), uint64_t(12), uint64_t(15)}) {
+        auto b = ext_box("esds", bad_sz, std::vector<uint8_t>(16, 0));
+        CHECK_FALSE(crispasr::core::mp4_read_box(b.data(), b.size(), 0, box));
+    }
+
+    // Valid 64-bit extended box (size == 24, 16-byte header + 8-byte payload)
+    {
+        auto b = ext_box("uuid", 24u, std::vector<uint8_t>(8, 0xAB));
+        REQUIRE(crispasr::core::mp4_read_box(b.data(), b.size(), 0, box));
+        CHECK(box.size == 24u);
+        CHECK(box.data_off == 16u);
+    }
+
+    // Truncated 64-bit header (< 16 bytes available)
+    {
+        std::vector<uint8_t> short_ext(12, 0);
+        short_ext[3] = 1; // sz32 == 1
+        CHECK_FALSE(crispasr::core::mp4_read_box(short_ext.data(), short_ext.size(), 0, box));
+    }
+
+    // Out-of-bounds pos
+    {
+        std::vector<uint8_t> buf(16, 0);
+        CHECK_FALSE(crispasr::core::mp4_read_box(buf.data(), buf.size(), 17, box));
+    }
 }

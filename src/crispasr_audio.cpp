@@ -69,6 +69,9 @@
 #undef STB_VORBIS_HEADER_ONLY
 #include "../examples/stb_vorbis.c"
 
+#include "core/mp4_box.h"
+
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -212,6 +215,107 @@ void crispasr_report_decode_ceiling(const char* path, size_t max_frames) {
                  "                 raise CRISPASR_MAX_DECODED_FRAMES.\n",
                  path ? path : "(null)", max_frames, kTargetSampleRate);
 }
+
+// Overflow-safe check for whether `frames` at `src_rate` exceeds `max_frames + slack`
+// when scaled to `kTargetSampleRate`.
+bool crispasr_exceeds_scaled_ceiling(size_t frames, uint32_t src_rate, size_t max_frames, size_t slack) {
+    if (max_frames == 0 || src_rate == 0)
+        return false;
+    const uint64_t target_rate = (uint64_t)(kTargetSampleRate > 0 ? kTargetSampleRate : 16000);
+    if (max_frames > UINT64_MAX - slack)
+        return false;
+    const uint64_t limit = (uint64_t)max_frames + (uint64_t)slack;
+    if ((uint64_t)src_rate > UINT64_MAX / limit)
+        return false;
+    const uint64_t max_in = (limit * (uint64_t)src_rate) / target_rate;
+    return (uint64_t)frames > max_in;
+}
+
+// Shared bounded resample / pass-through helper for custom decoders.
+// Returns 0 with malloc-owned *out_buf, -2 on invalid/unsupported input,
+// -3 on ceiling/OOM/overflow, -4 on resampler failure.
+int crispasr_resample_bounded(const char* path, const float* in, size_t in_frames, int channels, uint32_t src_rate,
+                              float** out_buf, int* out_frames) {
+    if (!in || in_frames == 0 || channels <= 0 || channels > 2 || src_rate == 0 || !out_buf || !out_frames)
+        return -2;
+    *out_buf = nullptr;
+    *out_frames = 0;
+
+    const size_t max_frames = crispasr_max_decoded_frames(path);
+    const size_t frame_bytes = (size_t)channels * sizeof(float);
+
+    if (src_rate == (uint32_t)kTargetSampleRate) {
+        if (max_frames && in_frames > max_frames) {
+            crispasr_report_decode_ceiling(path, max_frames);
+            return -3;
+        }
+        if (in_frames > (size_t)INT_MAX || in_frames > SIZE_MAX / frame_bytes)
+            return -3;
+        const size_t nbytes = in_frames * frame_bytes;
+        float* result = (float*)std::malloc(nbytes);
+        if (!result)
+            return -3;
+        std::memcpy(result, in, nbytes);
+        *out_buf = result;
+        *out_frames = (int)in_frames;
+        return 0;
+    }
+
+    ma_resampler_config rcfg = ma_resampler_config_init(ma_format_f32, (ma_uint32)channels, src_rate,
+                                                        (ma_uint32)kTargetSampleRate, ma_resample_algorithm_linear);
+    ma_resampler resampler;
+    if (ma_resampler_init(&rcfg, nullptr, &resampler) != MA_SUCCESS)
+        return -2;
+
+    ma_uint64 in_len = (ma_uint64)in_frames;
+    ma_uint64 out_len = 0;
+    if (ma_resampler_get_expected_output_frame_count(&resampler, in_len, &out_len) != MA_SUCCESS) {
+        ma_resampler_uninit(&resampler, nullptr);
+        return -2;
+    }
+    if (max_frames && out_len > (ma_uint64)max_frames) {
+        crispasr_report_decode_ceiling(path, max_frames);
+        ma_resampler_uninit(&resampler, nullptr);
+        return -3;
+    }
+    if (out_len > (ma_uint64)INT_MAX || out_len > UINT64_MAX - 256u) {
+        ma_resampler_uninit(&resampler, nullptr);
+        return -3;
+    }
+    const ma_uint64 alloc_frames64 = out_len + 256u;
+    if (alloc_frames64 > (ma_uint64)(SIZE_MAX / frame_bytes)) {
+        ma_resampler_uninit(&resampler, nullptr);
+        return -3;
+    }
+    const size_t alloc_frames = (size_t)alloc_frames64;
+    float* resampled = (float*)std::malloc(alloc_frames * frame_bytes);
+    if (!resampled) {
+        ma_resampler_uninit(&resampler, nullptr);
+        return -3;
+    }
+
+    ma_uint64 in_consumed = in_len;
+    ma_uint64 out_produced = (ma_uint64)alloc_frames;
+    const ma_result rrc = ma_resampler_process_pcm_frames(&resampler, in, &in_consumed, resampled, &out_produced);
+    ma_resampler_uninit(&resampler, nullptr);
+    if (rrc != MA_SUCCESS) {
+        std::free(resampled);
+        return -4;
+    }
+    if (out_produced == 0 || out_produced > (ma_uint64)INT_MAX) {
+        std::free(resampled);
+        return -2;
+    }
+    if (max_frames && out_produced > (ma_uint64)max_frames) {
+        crispasr_report_decode_ceiling(path, max_frames);
+        std::free(resampled);
+        return -3;
+    }
+
+    *out_buf = resampled;
+    *out_frames = (int)out_produced;
+    return 0;
+}
 } // namespace
 
 // Apple-platform fallback for formats the permissive miniaudio path can't
@@ -289,6 +393,11 @@ int crispasr_at_decode(const char* path, int want_channels, float** out_interlea
             // so the clamp cannot spin re-allocating the same size forever.
             if (max_frames && newcap > max_frames + chunkFrames)
                 newcap = max_frames + chunkFrames;
+            if (newcap > SIZE_MAX / ((size_t)ch * sizeof(float))) {
+                std::free(buf);
+                ExtAudioFileDispose(af);
+                return -3;
+            }
             float* nb = (float*)std::realloc(buf, newcap * (size_t)ch * sizeof(float));
             if (!nb) {
                 std::free(buf);
@@ -317,6 +426,10 @@ int crispasr_at_decode(const char* path, int want_channels, float** out_interlea
     if (used == 0) {
         std::free(buf);
         return -2;
+    }
+    if (used > (size_t)INT_MAX) {
+        std::free(buf);
+        return -3;
     }
     *out_interleaved = buf;
     *out_frames = (int)used;
@@ -357,7 +470,7 @@ int crispasr_au_decode(const char* path, int want_channels, float** out_buf, int
     uint32_t file_rate = au_be32(hdr + 16);
     uint32_t file_ch = au_be32(hdr + 20);
 
-    if (file_rate == 0 || file_ch == 0) {
+    if (file_rate == 0 || file_ch == 0 || file_ch > 64u) {
         std::fclose(f);
         return -2;
     }
@@ -424,6 +537,10 @@ int crispasr_au_decode(const char* path, int want_channels, float** out_buf, int
         actual_size = avail;
     }
 
+    if ((size_t)file_ch > SIZE_MAX / (size_t)bytes_per_sample) {
+        std::fclose(f);
+        return -2;
+    }
     size_t frame_size = (size_t)bytes_per_sample * file_ch;
     if (frame_size == 0) {
         std::fclose(f);
@@ -434,6 +551,18 @@ int crispasr_au_decode(const char* path, int want_channels, float** out_buf, int
         std::fclose(f);
         return -2;
     }
+    if ((size_t)file_ch > SIZE_MAX / sizeof(float) || n_frames > SIZE_MAX / ((size_t)file_ch * sizeof(float))) {
+        std::fclose(f);
+        return -3;
+    }
+
+    // Reject pathological resampling amplification before allocating PCM buffers.
+    const size_t max_frames = crispasr_max_decoded_frames(path);
+    if (crispasr_exceeds_scaled_ceiling(n_frames, file_rate, max_frames, 256u)) {
+        crispasr_report_decode_ceiling(path, max_frames);
+        std::fclose(f);
+        return -3;
+    }
 
     // Read raw data
     std::vector<uint8_t> raw(actual_size);
@@ -442,6 +571,10 @@ int crispasr_au_decode(const char* path, int want_channels, float** out_buf, int
     if (got < frame_size)
         return -2;
     n_frames = got / frame_size;
+    if (crispasr_exceeds_scaled_ceiling(n_frames, file_rate, max_frames, 256u)) {
+        crispasr_report_decode_ceiling(path, max_frames);
+        return -3;
+    }
 
     auto ulaw_to_f32 = [](uint8_t u) -> float {
         u = ~u;
@@ -510,6 +643,8 @@ int crispasr_au_decode(const char* path, int want_channels, float** out_buf, int
             mixed[i] = sum / (float)file_ch;
         }
     } else if (out_ch == 2 && file_ch == 1) {
+        if (n_frames > SIZE_MAX / (2u * sizeof(float)))
+            return -3;
         mixed.resize(n_frames * 2);
         for (size_t i = 0; i < n_frames; ++i) {
             mixed[i * 2] = decoded[i];
@@ -525,44 +660,13 @@ int crispasr_au_decode(const char* path, int want_channels, float** out_buf, int
         mixed = std::move(decoded);
     }
 
-    // Resample to kTargetSampleRate if needed
-    if (file_rate != (uint32_t)kTargetSampleRate) {
-        ma_resampler_config rcfg = ma_resampler_config_init(ma_format_f32, (ma_uint32)out_ch, file_rate,
-                                                            kTargetSampleRate, ma_resample_algorithm_linear);
-        ma_resampler resampler;
-        if (ma_resampler_init(&rcfg, nullptr, &resampler) != MA_SUCCESS)
-            return -2;
-
-        // Estimate output size
-        ma_uint64 in_len = n_frames;
-        ma_uint64 out_len = 0;
-        ma_resampler_get_expected_output_frame_count(&resampler, in_len, &out_len);
-        out_len += 256; // margin
-
-        float* resampled = (float*)std::malloc(out_len * (size_t)out_ch * sizeof(float));
-        if (!resampled) {
-            ma_resampler_uninit(&resampler, nullptr);
-            return -3;
-        }
-
-        ma_uint64 in_consumed = in_len;
-        ma_uint64 out_produced = out_len;
-        ma_resampler_process_pcm_frames(&resampler, mixed.data(), &in_consumed, resampled, &out_produced);
-        ma_resampler_uninit(&resampler, nullptr);
-
-        *out_buf = resampled;
-        *out_frames = (int)out_produced;
-        *out_channels = out_ch;
-        return 0;
-    }
-
-    // No resampling needed
-    float* result = (float*)std::malloc(mixed.size() * sizeof(float));
-    if (!result)
-        return -3;
-    std::memcpy(result, mixed.data(), mixed.size() * sizeof(float));
+    float* result = nullptr;
+    int result_frames = 0;
+    const int rrc = crispasr_resample_bounded(path, mixed.data(), n_frames, out_ch, file_rate, &result, &result_frames);
+    if (rrc != 0)
+        return rrc;
     *out_buf = result;
-    *out_frames = (int)n_frames;
+    *out_frames = result_frames;
     *out_channels = out_ch;
     return 0;
 }
@@ -617,6 +721,7 @@ int crispasr_amr_decode(const char* path, int want_channels, float** out_buf, in
         return -2;
     }
 
+    const size_t max_frames = crispasr_max_decoded_frames(path);
     std::vector<int16_t> pcm_all;
     uint8_t toc;
     uint8_t frame_buf[64]; // max AMR-WB frame is 60 bytes + toc
@@ -644,6 +749,15 @@ int crispasr_amr_decode(const char* path, int want_channels, float** out_buf, in
             Decoder_Interface_Decode(dec, frame_buf, pcm_frame, 0);
         }
         pcm_all.insert(pcm_all.end(), pcm_frame, pcm_frame + frame_samples);
+        if (crispasr_exceeds_scaled_ceiling(pcm_all.size(), (uint32_t)pcm_rate, max_frames, 256u)) {
+            crispasr_report_decode_ceiling(path, max_frames);
+            std::fclose(f);
+            if (is_wb)
+                D_IF_exit(dec);
+            else
+                Decoder_Interface_exit(dec);
+            return -3;
+        }
     }
     std::fclose(f);
 
@@ -665,66 +779,33 @@ int crispasr_amr_decode(const char* path, int want_channels, float** out_buf, in
     if (out_ch > 2)
         out_ch = 2;
 
-    // Resample to 16 kHz if NB (8 kHz)
-    if (pcm_rate != kTargetSampleRate) {
-        ma_resampler_config rcfg = ma_resampler_config_init(ma_format_f32, 1, (ma_uint32)pcm_rate, kTargetSampleRate,
-                                                            ma_resample_algorithm_linear);
-        ma_resampler resampler;
-        if (ma_resampler_init(&rcfg, nullptr, &resampler) != MA_SUCCESS)
-            return -2;
+    float* mono_out = nullptr;
+    int out_produced = 0;
+    const int rrc =
+        crispasr_resample_bounded(path, f32.data(), n_samples, 1, (uint32_t)pcm_rate, &mono_out, &out_produced);
+    if (rrc != 0)
+        return rrc;
 
-        ma_uint64 in_len = n_samples;
-        ma_uint64 out_len = 0;
-        ma_resampler_get_expected_output_frame_count(&resampler, in_len, &out_len);
-        out_len += 256;
-
-        float* resampled = (float*)std::malloc(out_len * sizeof(float));
-        if (!resampled) {
-            ma_resampler_uninit(&resampler, nullptr);
+    if (out_ch == 2) {
+        if ((size_t)out_produced > SIZE_MAX / (2u * sizeof(float))) {
+            std::free(mono_out);
             return -3;
         }
-
-        ma_uint64 in_consumed = in_len;
-        ma_uint64 out_produced = out_len;
-        ma_resampler_process_pcm_frames(&resampler, f32.data(), &in_consumed, resampled, &out_produced);
-        ma_resampler_uninit(&resampler, nullptr);
-
-        // If stereo requested from mono source, duplicate
-        if (out_ch == 2) {
-            float* stereo = (float*)std::malloc(out_produced * 2 * sizeof(float));
-            if (!stereo) {
-                std::free(resampled);
-                return -3;
-            }
-            for (ma_uint64 i = 0; i < out_produced; ++i) {
-                stereo[i * 2] = resampled[i];
-                stereo[i * 2 + 1] = resampled[i];
-            }
-            std::free(resampled);
-            *out_buf = stereo;
-        } else {
-            *out_buf = resampled;
+        float* stereo = (float*)std::malloc((size_t)out_produced * 2u * sizeof(float));
+        if (!stereo) {
+            std::free(mono_out);
+            return -3;
         }
-        *out_frames = (int)out_produced;
-        *out_channels = out_ch;
-        return 0;
-    }
-
-    // Already 16 kHz (WB)
-    size_t out_size = n_samples * (size_t)out_ch;
-    float* result = (float*)std::malloc(out_size * sizeof(float));
-    if (!result)
-        return -3;
-    if (out_ch == 2) {
-        for (size_t i = 0; i < n_samples; ++i) {
-            result[i * 2] = f32[i];
-            result[i * 2 + 1] = f32[i];
+        for (int i = 0; i < out_produced; ++i) {
+            stereo[(size_t)i * 2u] = mono_out[i];
+            stereo[(size_t)i * 2u + 1u] = mono_out[i];
         }
+        std::free(mono_out);
+        *out_buf = stereo;
     } else {
-        std::memcpy(result, f32.data(), n_samples * sizeof(float));
+        *out_buf = mono_out;
     }
-    *out_buf = result;
-    *out_frames = (int)n_samples;
+    *out_frames = out_produced;
     *out_channels = out_ch;
     return 0;
 }
@@ -1057,13 +1138,20 @@ static std::vector<OpusPacket> parse_block_packets(const uint8_t* block_data, si
         size_t total = 0;
         for (int i = 0; i < n_frames - 1; ++i) {
             size_t sz = 0;
+            bool terminated = false;
             while (br.remaining() > 0) {
                 uint8_t b = block_data[br.pos];
                 br.skip(1);
+                if (sz > block_size - b)
+                    return packets;
                 sz += b;
-                if (b < 255)
+                if (b < 255) {
+                    terminated = true;
                     break;
+                }
             }
+            if (!terminated || total > br.remaining() || sz > br.remaining() - total)
+                return packets;
             sizes.push_back(sz);
             total += sz;
         }
@@ -1324,6 +1412,8 @@ int crispasr_webm_decode(const char* path, int want_channels, float** out_buf, i
         if (const char* pref = std::getenv("CRISPASR_OPUS_DECODER"))
             use_libopus = pref[0] && std::strcmp(pref, "glint") != 0 && std::strcmp(pref, "auto") != 0;
 #endif
+        const size_t max_frames = crispasr_max_decoded_frames(path);
+        const size_t opus_slack = 5760u + (size_t)(pre_skip > 0 ? pre_skip : 0);
         if (use_libopus) {
 #if defined(CRISPASR_HAVE_OPUS)
             int opus_err = 0;
@@ -1332,8 +1422,14 @@ int crispasr_webm_decode(const char* path, int want_channels, float** out_buf, i
                 return -2;
             for (auto& pkt : opus_packets) {
                 int n = opus_decode_float(opus_dec, pkt.data(), (opus_int32)pkt.size(), frame_buf.data(), 5760, 0);
-                if (n > 0)
+                if (n > 0) {
                     pcm_all.insert(pcm_all.end(), frame_buf.data(), frame_buf.data() + n * ch);
+                    if (crispasr_exceeds_scaled_ceiling(pcm_all.size() / (size_t)ch, 48000u, max_frames, opus_slack)) {
+                        crispasr_report_decode_ceiling(path, max_frames);
+                        opus_decoder_destroy(opus_dec);
+                        return -3;
+                    }
+                }
             }
             opus_decoder_destroy(opus_dec);
 #endif
@@ -1346,8 +1442,14 @@ int crispasr_webm_decode(const char* path, int want_channels, float** out_buf, i
                 return -2;
             for (auto& pkt : opus_packets) {
                 int n = glint_opus_decode(gdec, pkt.data(), (int)pkt.size(), frame_buf.data(), 5760);
-                if (n > 0)
+                if (n > 0) {
                     pcm_all.insert(pcm_all.end(), frame_buf.data(), frame_buf.data() + n * ch);
+                    if (crispasr_exceeds_scaled_ceiling(pcm_all.size() / (size_t)ch, 48000u, max_frames, opus_slack)) {
+                        crispasr_report_decode_ceiling(path, max_frames);
+                        glint_opus_dec_destroy(gdec);
+                        return -3;
+                    }
+                }
             }
             glint_opus_dec_destroy(gdec);
         }
@@ -1382,31 +1484,14 @@ int crispasr_webm_decode(const char* path, int want_channels, float** out_buf, i
             src_ch = 1;
         }
 
-        // Resample 48000 → 16000
-        ma_resampler_config rcfg = ma_resampler_config_init(ma_format_f32, (ma_uint32)src_ch, 48000, kTargetSampleRate,
-                                                            ma_resample_algorithm_linear);
-        ma_resampler resampler;
-        if (ma_resampler_init(&rcfg, nullptr, &resampler) != MA_SUCCESS)
-            return -2;
-
-        ma_uint64 in_len = trimmed_frames;
-        ma_uint64 out_len = 0;
-        ma_resampler_get_expected_output_frame_count(&resampler, in_len, &out_len);
-        out_len += 256;
-
-        float* result = (float*)std::malloc(out_len * (size_t)src_ch * sizeof(float));
-        if (!result) {
-            ma_resampler_uninit(&resampler, nullptr);
-            return -3;
-        }
-
-        ma_uint64 in_consumed = in_len;
-        ma_uint64 out_produced = out_len;
-        ma_resampler_process_pcm_frames(&resampler, src, &in_consumed, result, &out_produced);
-        ma_resampler_uninit(&resampler, nullptr);
-
+        float* result = nullptr;
+        int result_frames = 0;
+        const int rrc =
+            crispasr_resample_bounded(path, src, trimmed_frames, src_ch, 48000u, &result, &result_frames);
+        if (rrc != 0)
+            return rrc;
         *out_buf = result;
-        *out_frames = (int)out_produced;
+        *out_frames = result_frames;
         *out_channels = src_ch;
         return 0;
     } else {
@@ -1429,18 +1514,27 @@ int crispasr_webm_decode(const char* path, int want_channels, float** out_buf, i
         size_t pos = 1;
         size_t hdr_sizes[3] = {};
         for (int h = 0; h < 2; ++h) {
+            bool terminated = false;
             while (pos < cp_size) {
                 uint8_t b = cp[pos++];
+                if (hdr_sizes[h] > cp_size - b)
+                    return -2;
                 hdr_sizes[h] += b;
-                if (b < 255)
+                if (b < 255) {
+                    terminated = true;
                     break;
+                }
             }
+            if (!terminated)
+                return -2;
         }
         size_t hdr_data_start = pos;
-        size_t used = hdr_sizes[0] + hdr_sizes[1];
-        if (hdr_data_start + used > cp_size)
+        if (hdr_sizes[0] > cp_size - hdr_data_start)
             return -2;
-        hdr_sizes[2] = cp_size - hdr_data_start - used;
+        size_t rem_after_0 = cp_size - hdr_data_start - hdr_sizes[0];
+        if (hdr_sizes[1] > rem_after_0)
+            return -2;
+        hdr_sizes[2] = rem_after_0 - hdr_sizes[1];
 
         const uint8_t* hdr_ptrs[3];
         hdr_ptrs[0] = cp + hdr_data_start;
@@ -1503,57 +1597,71 @@ int crispasr_webm_decode(const char* path, int want_channels, float** out_buf, i
             }
 
             void write_page(const uint8_t* pkt_data, size_t pkt_size, uint8_t header_type, int64_t gran) {
-                // Split packet into 255-byte segments + remainder
-                size_t n_segs = pkt_size / 255 + 1;
-                size_t hdr_size = 27 + n_segs;
-                size_t page_start = data.size();
-                data.resize(page_start + hdr_size + pkt_size);
+                // RFC 3533 multi-page framing: each Ogg page holds at most 255
+                // lacing segments (max 255 * 255 = 65,025 bytes of packet data).
+                static const size_t kMaxPageData = 255u * 255u;
+                size_t offset = 0;
+                bool first = true;
+                for (;;) {
+                    const size_t rem = pkt_size - offset;
+                    const bool is_continuation = !first;
+                    const bool more_pages = (rem >= kMaxPageData);
+                    const size_t chunk = more_pages ? kMaxPageData : rem;
+                    const size_t n_segs = more_pages ? 255u : (chunk / 255u + 1u);
+                    const size_t hdr_size = 27u + n_segs;
+                    const size_t page_start = data.size();
+                    data.resize(page_start + hdr_size + chunk);
 
-                uint8_t* h = data.data() + page_start;
-                // Capture pattern
-                h[0] = 'O';
-                h[1] = 'g';
-                h[2] = 'g';
-                h[3] = 'S';
-                h[4] = 0; // version
-                h[5] = header_type;
-                // Granule position (little-endian int64)
-                for (int i = 0; i < 8; ++i)
-                    h[6 + i] = (uint8_t)((gran >> (i * 8)) & 0xFF);
-                // Serial number (little-endian)
-                for (int i = 0; i < 4; ++i)
-                    h[14 + i] = (uint8_t)((serial >> (i * 8)) & 0xFF);
-                // Page sequence number (little-endian)
-                for (int i = 0; i < 4; ++i)
-                    h[18 + i] = (uint8_t)((page_seq >> (i * 8)) & 0xFF);
-                // Checksum placeholder (filled after)
-                h[22] = h[23] = h[24] = h[25] = 0;
-                // Number of segments
-                h[26] = (uint8_t)n_segs;
-                // Segment table
-                size_t remaining = pkt_size;
-                for (size_t s = 0; s < n_segs; ++s) {
-                    if (remaining >= 255) {
-                        h[27 + s] = 255;
-                        remaining -= 255;
-                    } else {
-                        h[27 + s] = (uint8_t)remaining;
-                        remaining = 0;
+                    uint8_t page_flags = header_type;
+                    if (is_continuation) {
+                        page_flags |= 0x01;  // continued packet
+                        page_flags &= ~0x02; // BOS only on first page
                     }
+                    if (more_pages)
+                        page_flags &= ~0x04; // EOS only on final page
+                    const int64_t page_gran = more_pages ? -1 : gran;
+
+                    uint8_t* h = data.data() + page_start;
+                    h[0] = 'O';
+                    h[1] = 'g';
+                    h[2] = 'g';
+                    h[3] = 'S';
+                    h[4] = 0; // version
+                    h[5] = page_flags;
+                    for (int i = 0; i < 8; ++i)
+                        h[6 + i] = (uint8_t)((page_gran >> (i * 8)) & 0xFF);
+                    for (int i = 0; i < 4; ++i)
+                        h[14 + i] = (uint8_t)((serial >> (i * 8)) & 0xFF);
+                    for (int i = 0; i < 4; ++i)
+                        h[18 + i] = (uint8_t)((page_seq >> (i * 8)) & 0xFF);
+                    h[22] = h[23] = h[24] = h[25] = 0;
+                    h[26] = (uint8_t)n_segs;
+
+                    size_t seg_rem = chunk;
+                    for (size_t s = 0; s < n_segs; ++s) {
+                        if (seg_rem >= 255u) {
+                            h[27 + s] = 255u;
+                            seg_rem -= 255u;
+                        } else {
+                            h[27 + s] = (uint8_t)seg_rem;
+                            seg_rem = 0;
+                        }
+                    }
+                    if (pkt_data && chunk > 0)
+                        std::memcpy(data.data() + page_start + hdr_size, pkt_data + offset, chunk);
+
+                    uint32_t crc = ogg_crc(data.data() + page_start, hdr_size + chunk);
+                    h[22] = (uint8_t)(crc & 0xFF);
+                    h[23] = (uint8_t)((crc >> 8) & 0xFF);
+                    h[24] = (uint8_t)((crc >> 16) & 0xFF);
+                    h[25] = (uint8_t)((crc >> 24) & 0xFF);
+
+                    ++page_seq;
+                    offset += chunk;
+                    first = false;
+                    if (!more_pages)
+                        break;
                 }
-                // Packet data (the EOS page is empty: pkt_data=nullptr, pkt_size=0
-                // — memcpy(dst, nullptr, 0) is UB, so guard it).
-                if (pkt_data && pkt_size > 0)
-                    std::memcpy(data.data() + page_start + hdr_size, pkt_data, pkt_size);
-
-                // Compute and fill CRC
-                uint32_t crc = ogg_crc(data.data() + page_start, hdr_size + pkt_size);
-                h[22] = (uint8_t)(crc & 0xFF);
-                h[23] = (uint8_t)((crc >> 8) & 0xFF);
-                h[24] = (uint8_t)((crc >> 16) & 0xFF);
-                h[25] = (uint8_t)((crc >> 24) & 0xFF);
-
-                ++page_seq;
             }
         };
 
@@ -1588,12 +1696,17 @@ int crispasr_webm_decode(const char* path, int want_channels, float** out_buf, i
         // Write EOS page (empty, with EOS flag)
         ogg.write_page(nullptr, 0, 0x04, granule);
 
+        if (ogg.data.size() > (size_t)INT_MAX)
+            return -2;
+
         // Decode via stb_vorbis
         int stb_ch = 0, stb_rate = 0;
         short* stb_pcm = nullptr;
         int stb_samples = stb_vorbis_decode_memory(ogg.data.data(), (int)ogg.data.size(), &stb_ch, &stb_rate, &stb_pcm);
-        if (stb_samples <= 0 || !stb_pcm)
+        if (stb_samples <= 0 || !stb_pcm || stb_ch <= 0 || stb_rate <= 0) {
+            free(stb_pcm);
             return -2;
+        }
 
         // Convert s16 → f32 and downmix
         int out_ch = want_channels > 0 ? want_channels : 1;
@@ -1601,6 +1714,12 @@ int crispasr_webm_decode(const char* path, int want_channels, float** out_buf, i
             out_ch = 2;
 
         size_t n_frames = (size_t)stb_samples;
+        const size_t max_frames = crispasr_max_decoded_frames(path);
+        if (crispasr_exceeds_scaled_ceiling(n_frames, (uint32_t)stb_rate, max_frames, 256u)) {
+            crispasr_report_decode_ceiling(path, max_frames);
+            free(stb_pcm);
+            return -3;
+        }
         std::vector<float> f32(n_frames);
         if (stb_ch >= 2 && out_ch == 1) {
             for (size_t i = 0; i < n_frames; ++i)
@@ -1611,42 +1730,14 @@ int crispasr_webm_decode(const char* path, int want_channels, float** out_buf, i
         }
         free(stb_pcm);
 
-        // Resample to 16 kHz
-        if ((uint32_t)stb_rate != (uint32_t)kTargetSampleRate) {
-            ma_resampler_config rcfg = ma_resampler_config_init(ma_format_f32, 1, (ma_uint32)stb_rate,
-                                                                kTargetSampleRate, ma_resample_algorithm_linear);
-            ma_resampler resampler;
-            if (ma_resampler_init(&rcfg, nullptr, &resampler) != MA_SUCCESS)
-                return -2;
-
-            ma_uint64 in_len = n_frames;
-            ma_uint64 out_len_est = 0;
-            ma_resampler_get_expected_output_frame_count(&resampler, in_len, &out_len_est);
-            out_len_est += 256;
-
-            float* result = (float*)std::malloc(out_len_est * sizeof(float));
-            if (!result) {
-                ma_resampler_uninit(&resampler, nullptr);
-                return -3;
-            }
-
-            ma_uint64 in_consumed = in_len;
-            ma_uint64 out_produced = out_len_est;
-            ma_resampler_process_pcm_frames(&resampler, f32.data(), &in_consumed, result, &out_produced);
-            ma_resampler_uninit(&resampler, nullptr);
-
-            *out_buf = result;
-            *out_frames = (int)out_produced;
-            *out_channels = 1;
-            return 0;
-        }
-
-        float* result = (float*)std::malloc(n_frames * sizeof(float));
-        if (!result)
-            return -3;
-        std::memcpy(result, f32.data(), n_frames * sizeof(float));
+        float* result = nullptr;
+        int result_frames = 0;
+        const int rrc =
+            crispasr_resample_bounded(path, f32.data(), n_frames, 1, (uint32_t)stb_rate, &result, &result_frames);
+        if (rrc != 0)
+            return rrc;
         *out_buf = result;
-        *out_frames = (int)n_frames;
+        *out_frames = result_frames;
         *out_channels = 1;
         return 0;
     }
@@ -1750,45 +1841,11 @@ static FdkAacLib& fdk_aac() {
     return lib;
 }
 
-// Read 32-bit big-endian from buffer
-static inline uint32_t mp4_be32(const uint8_t* p) {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
-static inline uint64_t mp4_be64(const uint8_t* p) {
-    return ((uint64_t)mp4_be32(p) << 32) | mp4_be32(p + 4);
-}
-static inline uint16_t mp4_be16(const uint8_t* p) {
-    return (uint16_t)((p[0] << 8) | p[1]);
-}
-
-struct MP4Box {
-    uint32_t type;
-    uint64_t size;     // total box size including header
-    uint64_t data_off; // offset of payload after header
-};
-
-// Read box header at position `pos` in buffer; returns false at EOF.
-static bool mp4_read_box(const uint8_t* data, size_t data_size, size_t pos, MP4Box& box) {
-    if (pos + 8 > data_size)
-        return false;
-    uint32_t sz32 = mp4_be32(data + pos);
-    box.type = mp4_be32(data + pos + 4);
-    if (sz32 == 1) {
-        // 64-bit extended size
-        if (pos + 16 > data_size)
-            return false;
-        box.size = mp4_be64(data + pos + 8);
-        box.data_off = pos + 16;
-    } else if (sz32 == 0) {
-        // Box extends to EOF
-        box.size = data_size - pos;
-        box.data_off = pos + 8;
-    } else {
-        box.size = sz32;
-        box.data_off = pos + 8;
-    }
-    return box.size >= 8 && pos + box.size <= data_size;
-}
+using crispasr::core::MP4Box;
+using crispasr::core::mp4_be16;
+using crispasr::core::mp4_be32;
+using crispasr::core::mp4_be64;
+using crispasr::core::mp4_read_box;
 
 // 4-char code as uint32
 static constexpr uint32_t FOURCC(char a, char b, char c, char d) {
@@ -2038,18 +2095,18 @@ static bool mp4_parse_audio(const uint8_t* data, size_t data_size, MP4AudioInfo&
                                 info.channels = mp4_be16(data + mp4a_data + 16);
                                 // sample_rate is 16.16 fixed point at offset 24
                                 info.sample_rate = mp4_be16(data + mp4a_data + 24);
-                            }
-                            // Find esds inside mp4a
-                            size_t p6 = mp4a_data + 28;
-                            size_t mp4a_end = entry_pos + ent.size;
-                            while (p6 < mp4a_end) {
-                                MP4Box b6;
-                                if (!mp4_read_box(data, data_size, p6, b6))
-                                    break;
-                                if (b6.type == FOURCC('e', 's', 'd', 's')) {
-                                    parse_esds(data + b6.data_off, (p6 + b6.size) - b6.data_off, info.asc);
+                                // Find esds inside mp4a
+                                size_t p6 = mp4a_data + 28;
+                                size_t mp4a_end = entry_pos + ent.size;
+                                while (p6 < mp4a_end) {
+                                    MP4Box b6;
+                                    if (!mp4_read_box(data, data_size, p6, b6))
+                                        break;
+                                    if (b6.type == FOURCC('e', 's', 'd', 's')) {
+                                        parse_esds(data + b6.data_off, (p6 + b6.size) - b6.data_off, info.asc);
+                                    }
+                                    p6 += b6.size;
                                 }
-                                p6 += b6.size;
                             }
                         }
                     }
@@ -2303,42 +2360,14 @@ int crispasr_m4a_decode(const char* path, int want_channels, float** out_buf, in
     if (out_ch > 2)
         out_ch = 2;
 
-    // Resample to 16 kHz
-    if (dec_sample_rate != (uint32_t)kTargetSampleRate) {
-        ma_resampler_config rcfg = ma_resampler_config_init(ma_format_f32, 1, dec_sample_rate, kTargetSampleRate,
-                                                            ma_resample_algorithm_linear);
-        ma_resampler resampler;
-        if (ma_resampler_init(&rcfg, nullptr, &resampler) != MA_SUCCESS)
-            return -2;
-
-        ma_uint64 in_len = n_samples;
-        ma_uint64 out_len = 0;
-        ma_resampler_get_expected_output_frame_count(&resampler, in_len, &out_len);
-        out_len += 256;
-
-        float* result = (float*)std::malloc(out_len * sizeof(float));
-        if (!result) {
-            ma_resampler_uninit(&resampler, nullptr);
-            return -3;
-        }
-
-        ma_uint64 in_consumed = in_len;
-        ma_uint64 out_produced = out_len;
-        ma_resampler_process_pcm_frames(&resampler, f32.data(), &in_consumed, result, &out_produced);
-        ma_resampler_uninit(&resampler, nullptr);
-
-        *out_buf = result;
-        *out_frames = (int)out_produced;
-        *out_channels = 1;
-        return 0;
-    }
-
-    float* result = (float*)std::malloc(n_samples * sizeof(float));
-    if (!result)
-        return -3;
-    std::memcpy(result, f32.data(), n_samples * sizeof(float));
+    float* result = nullptr;
+    int result_frames = 0;
+    const int rrc =
+        crispasr_resample_bounded(path, f32.data(), n_samples, 1, dec_sample_rate, &result, &result_frames);
+    if (rrc != 0)
+        return rrc;
     *out_buf = result;
-    *out_frames = (int)n_samples;
+    *out_frames = result_frames;
     *out_channels = 1;
     return 0;
 }
@@ -2387,7 +2416,9 @@ int crispasr_mf_decode(const char* path, int want_channels, float** out_buf, int
     reader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, outType);
     outType->Release();
 
+    const size_t max_frames = crispasr_max_decoded_frames(path);
     std::vector<float> pcm;
+    bool hit_ceiling = false;
     for (;;) {
         DWORD flags = 0;
         IMFSample* sample = nullptr;
@@ -2404,6 +2435,13 @@ int crispasr_mf_decode(const char* path, int want_channels, float** out_buf, int
             DWORD len = 0;
             buf->Lock(&raw, nullptr, &len);
             size_t n = len / sizeof(float);
+            if (n > (size_t)INT_MAX - pcm.size() || (max_frames && (pcm.size() >= max_frames || n > max_frames - pcm.size()))) {
+                buf->Unlock();
+                buf->Release();
+                sample->Release();
+                hit_ceiling = true;
+                break;
+            }
             const float* fp = reinterpret_cast<const float*>(raw);
             pcm.insert(pcm.end(), fp, fp + n);
             buf->Unlock();
@@ -2414,8 +2452,14 @@ int crispasr_mf_decode(const char* path, int want_channels, float** out_buf, int
     reader->Release();
     MFShutdown();
 
+    if (hit_ceiling) {
+        crispasr_report_decode_ceiling(path, max_frames);
+        return -3;
+    }
     if (pcm.empty())
         return -2;
+    if (pcm.size() > (size_t)INT_MAX || pcm.size() > SIZE_MAX / sizeof(float))
+        return -3;
 
     float* result = (float*)std::malloc(pcm.size() * sizeof(float));
     if (!result)
@@ -2478,6 +2522,11 @@ int crispasr_ndk_decode(const char* path, int want_channels, float** out_buf, in
     int32_t file_rate = 44100, file_ch = 1;
     AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_SAMPLE_RATE, &file_rate);
     AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_CHANNEL_COUNT, &file_ch);
+    if (file_rate <= 0 || file_ch <= 0) {
+        AMediaFormat_delete(fmt);
+        AMediaExtractor_delete(ex);
+        return -2;
+    }
 
     // Create the codec from the track's MIME type
     const char* mime = nullptr;
@@ -2561,42 +2610,14 @@ int crispasr_ndk_decode(const char* path, int want_channels, float** out_buf, in
     for (size_t i = 0; i < n; ++i)
         f32[i] = pcm_all[i] / 32768.0f;
 
-    // Resample to 16 kHz if needed
-    if (file_rate != kTargetSampleRate) {
-        ma_resampler_config rcfg = ma_resampler_config_init(ma_format_f32, 1, (ma_uint32)file_rate, kTargetSampleRate,
-                                                            ma_resample_algorithm_linear);
-        ma_resampler resampler;
-        if (ma_resampler_init(&rcfg, nullptr, &resampler) != MA_SUCCESS)
-            return -2;
-
-        ma_uint64 in_len = n;
-        ma_uint64 out_len = 0;
-        ma_resampler_get_expected_output_frame_count(&resampler, in_len, &out_len);
-        out_len += 256;
-
-        float* result = (float*)std::malloc(out_len * sizeof(float));
-        if (!result) {
-            ma_resampler_uninit(&resampler, nullptr);
-            return -3;
-        }
-
-        ma_uint64 in_consumed = in_len;
-        ma_uint64 out_produced = out_len;
-        ma_resampler_process_pcm_frames(&resampler, f32.data(), &in_consumed, result, &out_produced);
-        ma_resampler_uninit(&resampler, nullptr);
-
-        *out_buf = result;
-        *out_frames = (int)out_produced;
-        *out_channels = 1;
-        return 0;
-    }
-
-    float* result = (float*)std::malloc(n * sizeof(float));
-    if (!result)
-        return -3;
-    std::memcpy(result, f32.data(), n * sizeof(float));
+    float* result = nullptr;
+    int result_frames = 0;
+    const int rrc =
+        crispasr_resample_bounded(path, f32.data(), n, 1, (uint32_t)file_rate, &result, &result_frames);
+    if (rrc != 0)
+        return rrc;
     *out_buf = result;
-    *out_frames = (int)n;
+    *out_frames = result_frames;
     *out_channels = 1;
     return 0;
 }
@@ -2726,38 +2747,14 @@ int crispasr_adts_decode_glint(const char* path, int want_channels, float** out_
         std::fprintf(stderr, "[glint-aac] decoded %d frames, %zu samples @ %d Hz -> 16 kHz mono\n", decoded_frames,
                      mono.size(), sr);
 
-    // Resample native → 16 kHz mono (linear; matches the fdk/M4A path).
-    if (sr != kTargetSampleRate) {
-        ma_resampler_config rcfg =
-            ma_resampler_config_init(ma_format_f32, 1, (ma_uint32)sr, kTargetSampleRate, ma_resample_algorithm_linear);
-        ma_resampler rs;
-        if (ma_resampler_init(&rcfg, nullptr, &rs) != MA_SUCCESS)
-            return -2;
-        ma_uint64 in_len = mono.size();
-        ma_uint64 out_len = 0;
-        ma_resampler_get_expected_output_frame_count(&rs, in_len, &out_len);
-        out_len += 256;
-        float* result = (float*)std::malloc((size_t)out_len * sizeof(float));
-        if (!result) {
-            ma_resampler_uninit(&rs, nullptr);
-            return -3;
-        }
-        ma_uint64 in_consumed = in_len;
-        ma_uint64 out_produced = out_len;
-        ma_resampler_process_pcm_frames(&rs, mono.data(), &in_consumed, result, &out_produced);
-        ma_resampler_uninit(&rs, nullptr);
-        *out_buf = result;
-        *out_frames = (int)out_produced;
-        *out_channels = 1;
-        return 0;
-    }
-
-    float* result = (float*)std::malloc(mono.size() * sizeof(float));
-    if (!result)
-        return -3;
-    std::memcpy(result, mono.data(), mono.size() * sizeof(float));
+    float* result = nullptr;
+    int result_frames = 0;
+    const int rrc =
+        crispasr_resample_bounded(path, mono.data(), mono.size(), 1, (uint32_t)sr, &result, &result_frames);
+    if (rrc != 0)
+        return rrc;
     *out_buf = result;
-    *out_frames = (int)mono.size();
+    *out_frames = result_frames;
     *out_channels = 1;
     return 0;
 }
@@ -2825,45 +2822,15 @@ int crispasr_ogg_opus_decode_glint_16k(const char* path, float** out_itl, int* o
     if (dbg)
         std::fprintf(stderr, "[glint-opus] decoded %d frames, %d ch @ %d -> 16 kHz\n", frames, ch, sr);
 
-    // Resample native -> 16 kHz, preserving channels (interleaved, linear).
-    if (sr != kTargetSampleRate) {
-        ma_resampler_config rcfg = ma_resampler_config_init(ma_format_f32, (ma_uint32)ch, (ma_uint32)sr,
-                                                            kTargetSampleRate, ma_resample_algorithm_linear);
-        ma_resampler rs;
-        if (ma_resampler_init(&rcfg, nullptr, &rs) != MA_SUCCESS) {
-            glint_free(pcm);
-            return -2;
-        }
-        ma_uint64 in_len = (ma_uint64)frames;
-        ma_uint64 out_len = 0;
-        ma_resampler_get_expected_output_frame_count(&rs, in_len, &out_len);
-        out_len += 256;
-        float* result = (float*)std::malloc((size_t)out_len * (size_t)ch * sizeof(float));
-        if (!result) {
-            ma_resampler_uninit(&rs, nullptr);
-            glint_free(pcm);
-            return -3;
-        }
-        ma_uint64 in_consumed = in_len;
-        ma_uint64 out_produced = out_len;
-        ma_resampler_process_pcm_frames(&rs, pcm, &in_consumed, result, &out_produced);
-        ma_resampler_uninit(&rs, nullptr);
-        glint_free(pcm);
-        *out_itl = result;
-        *out_frames = (int)out_produced;
-        *out_channels = ch;
-        return 0;
-    }
-
-    float* result = (float*)std::malloc((size_t)frames * (size_t)ch * sizeof(float));
-    if (!result) {
-        glint_free(pcm);
-        return -3;
-    }
-    std::memcpy(result, pcm, (size_t)frames * (size_t)ch * sizeof(float));
+    float* result = nullptr;
+    int result_frames = 0;
+    const int rrc =
+        crispasr_resample_bounded(path, pcm, (size_t)frames, ch, (uint32_t)sr, &result, &result_frames);
     glint_free(pcm);
+    if (rrc != 0)
+        return rrc;
     *out_itl = result;
-    *out_frames = frames;
+    *out_frames = result_frames;
     *out_channels = ch;
     return 0;
 }
@@ -2878,6 +2845,14 @@ int crispasr_ogg_opus_decode_glint(const char* path, int want_channels, float** 
     int rc = crispasr_ogg_opus_decode_glint_16k(path, &itl, &frames, &ch);
     if (rc != 0)
         return rc;
+    if (!itl || frames <= 0 || ch <= 0) {
+        std::free(itl);
+        return -2;
+    }
+    if ((size_t)frames > SIZE_MAX / sizeof(float)) {
+        std::free(itl);
+        return -3;
+    }
     float* mono = (float*)std::malloc((size_t)frames * sizeof(float));
     if (!mono) {
         std::free(itl);
@@ -2913,128 +2888,91 @@ CA_EXPORT int crispasr_audio_load(const char* path, float** out_pcm, int* out_sa
     {
         float* g_buf = nullptr;
         int g_fr = 0, g_ch = 0;
-        if (crispasr_ogg_opus_decode_glint(path, 1, &g_buf, &g_fr, &g_ch) == 0) {
+        const int rc = crispasr_ogg_opus_decode_glint(path, 1, &g_buf, &g_fr, &g_ch);
+        if (rc == 0) {
             *out_pcm = g_buf;
             *out_samples = g_fr;
             if (out_sample_rate)
                 *out_sample_rate = kTargetSampleRate;
             return 0;
         }
+        if (rc == -3)
+            return -3;
     }
 
     ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, kTargetChannels, kTargetSampleRate);
     CRISPASR_OPUS_DECODER_CONFIG(cfg);
     ma_decoder decoder;
     if (ma_decoder_init_file(path, &cfg, &decoder) != MA_SUCCESS) {
-        // Raw ADTS AAC-LC (.aac) via the in-tree glint decoder — cross-platform,
-        // no runtime dependency, PRIMARY unless CRISPASR_AAC_DECODER pins the
-        // platform decoder. Returns -2 for non-ADTS (MP4/M4A) so the
-        // container-aware fallbacks below still run.
-        {
-            float* g_buf = nullptr;
-            int g_fr = 0, g_ch = 0;
-            if (crispasr_adts_decode_glint(path, 1, &g_buf, &g_fr, &g_ch) == 0) {
-                *out_pcm = g_buf;
-                *out_samples = g_fr;
+        auto try_mono_fallback = [&](int (*decode_fn)(const char*, int, float**, int*, int*)) -> int {
+            float* f_buf = nullptr;
+            int f_fr = 0, f_ch = 0;
+            const int rc = decode_fn(path, 1, &f_buf, &f_fr, &f_ch);
+            if (rc == 0) {
+                *out_pcm = f_buf;
+                *out_samples = f_fr;
                 if (out_sample_rate)
                     *out_sample_rate = kTargetSampleRate;
                 return 0;
             }
+            return (rc == -3) ? -3 : -2;
+        };
+
+        // Raw ADTS AAC-LC (.aac) via the in-tree glint decoder.
+        {
+            const int rc = try_mono_fallback(crispasr_adts_decode_glint);
+            if (rc == 0 || rc == -3)
+                return rc;
         }
 #if defined(__APPLE__)
-        // Format miniaudio can't decode (AAC / M4A / ALAC / CAF …) — try the
-        // OS-native AudioToolbox decoder. Requesting 1 channel gives mono
-        // directly (AudioConverter downmixes).
-        float* itl = nullptr;
-        int fr = 0, ch = 0;
-        if (crispasr_at_decode(path, 1, &itl, &fr, &ch) == 0) {
-            *out_pcm = itl;
-            *out_samples = fr;
-            if (out_sample_rate)
-                *out_sample_rate = kTargetSampleRate;
-            return 0;
+        {
+            const int rc = try_mono_fallback(crispasr_at_decode);
+            if (rc == 0 || rc == -3)
+                return rc;
         }
 #endif
         // AU / .snd fallback (inline, no external deps)
         {
-            float* au_buf = nullptr;
-            int au_fr = 0, au_ch = 0;
-            if (crispasr_au_decode(path, 1, &au_buf, &au_fr, &au_ch) == 0) {
-                *out_pcm = au_buf;
-                *out_samples = au_fr;
-                if (out_sample_rate)
-                    *out_sample_rate = kTargetSampleRate;
-                return 0;
-            }
+            const int rc = try_mono_fallback(crispasr_au_decode);
+            if (rc == 0 || rc == -3)
+                return rc;
         }
 #if defined(CRISPASR_HAVE_AMR)
         // AMR-NB/WB fallback (opencore-amr, Apache-2.0)
         {
-            float* amr_buf = nullptr;
-            int amr_fr = 0, amr_ch = 0;
-            if (crispasr_amr_decode(path, 1, &amr_buf, &amr_fr, &amr_ch) == 0) {
-                *out_pcm = amr_buf;
-                *out_samples = amr_fr;
-                if (out_sample_rate)
-                    *out_sample_rate = kTargetSampleRate;
-                return 0;
-            }
+            const int rc = try_mono_fallback(crispasr_amr_decode);
+            if (rc == 0 || rc == -3)
+                return rc;
         }
 #endif
-        // WebM/Matroska fallback (EBML demux → glint Opus, or libopus when
-        // CRISPASR_OPUS_DECODER=libopus; Vorbis via stb_vorbis). Now always
-        // available — no libopus required.
+        // WebM/Matroska fallback (EBML demux -> glint Opus or libopus; Vorbis via stb_vorbis).
         {
-            float* webm_buf = nullptr;
-            int webm_fr = 0, webm_ch = 0;
-            if (crispasr_webm_decode(path, 1, &webm_buf, &webm_fr, &webm_ch) == 0) {
-                *out_pcm = webm_buf;
-                *out_samples = webm_fr;
-                if (out_sample_rate)
-                    *out_sample_rate = kTargetSampleRate;
-                return 0;
-            }
+            const int rc = try_mono_fallback(crispasr_webm_decode);
+            if (rc == 0 || rc == -3)
+                return rc;
         }
 #if !defined(__APPLE__) && !defined(__EMSCRIPTEN__)
         // M4A / AAC / ADTS fallback (fdk-aac via dlopen, if installed)
         {
-            float* aac_buf = nullptr;
-            int aac_fr = 0, aac_ch = 0;
-            if (crispasr_m4a_decode(path, 1, &aac_buf, &aac_fr, &aac_ch) == 0) {
-                *out_pcm = aac_buf;
-                *out_samples = aac_fr;
-                if (out_sample_rate)
-                    *out_sample_rate = kTargetSampleRate;
-                return 0;
-            }
+            const int rc = try_mono_fallback(crispasr_m4a_decode);
+            if (rc == 0 || rc == -3)
+                return rc;
         }
 #endif
 #if defined(_WIN32) && !defined(__APPLE__)
         // Windows Media Foundation fallback for AAC/M4A
         {
-            float* mf_buf = nullptr;
-            int mf_fr = 0, mf_ch = 0;
-            if (crispasr_mf_decode(path, 1, &mf_buf, &mf_fr, &mf_ch) == 0) {
-                *out_pcm = mf_buf;
-                *out_samples = mf_fr;
-                if (out_sample_rate)
-                    *out_sample_rate = kTargetSampleRate;
-                return 0;
-            }
+            const int rc = try_mono_fallback(crispasr_mf_decode);
+            if (rc == 0 || rc == -3)
+                return rc;
         }
 #endif
 #if defined(CRISPASR_HAVE_MEDIA_NDK)
         // Android NDK MediaCodec fallback for AAC/M4A
         {
-            float* ndk_buf = nullptr;
-            int ndk_fr = 0, ndk_ch = 0;
-            if (crispasr_ndk_decode(path, 1, &ndk_buf, &ndk_fr, &ndk_ch) == 0) {
-                *out_pcm = ndk_buf;
-                *out_samples = ndk_fr;
-                if (out_sample_rate)
-                    *out_sample_rate = kTargetSampleRate;
-                return 0;
-            }
+            const int rc = try_mono_fallback(crispasr_ndk_decode);
+            if (rc == 0 || rc == -3)
+                return rc;
         }
 #endif
         return -2;
@@ -3063,6 +3001,11 @@ CA_EXPORT int crispasr_audio_load(const char* path, float** out_pcm, int* out_sa
             // the grow branch unreachable once the ceiling is allocated.
             if (max_frames && new_cap > max_frames + (size_t)kChunkFrames)
                 new_cap = max_frames + (size_t)kChunkFrames;
+            if (new_cap > SIZE_MAX / sizeof(float)) {
+                std::free(buf);
+                ma_decoder_uninit(&decoder);
+                return -3;
+            }
             float* nb = (float*)std::realloc(buf, new_cap * sizeof(float));
             if (!nb) {
                 if (buf)
@@ -3088,8 +3031,15 @@ CA_EXPORT int crispasr_audio_load(const char* path, float** out_pcm, int* out_sa
     }
     ma_decoder_uninit(&decoder);
 
-    // Trim trailing capacity we didn't fill — keeps the allocation tight.
-    if (used < capacity) {
+    if (used > (size_t)INT_MAX) {
+        std::free(buf);
+        return -3;
+    }
+    // Avoid std::realloc(buf, 0), which can free `buf` and return null on glibc.
+    if (used == 0) {
+        std::free(buf);
+        buf = nullptr;
+    } else if (used < capacity) {
         float* tb = (float*)std::realloc(buf, used * sizeof(float));
         if (tb)
             buf = tb;
@@ -3141,7 +3091,18 @@ CA_EXPORT int crispasr_audio_load_stereo(const char* path, float** out_left, flo
     {
         float* itl = nullptr;
         int fr = 0, ch = 0;
-        if (crispasr_ogg_opus_decode_glint_16k(path, &itl, &fr, &ch) == 0) {
+        const int rc = crispasr_ogg_opus_decode_glint_16k(path, &itl, &fr, &ch);
+        if (rc == -3)
+            return -3;
+        if (rc == 0) {
+            if (!itl || fr <= 0 || ch <= 0) {
+                std::free(itl);
+                return -2;
+            }
+            if ((size_t)fr > SIZE_MAX / sizeof(float)) {
+                std::free(itl);
+                return -3;
+            }
             float* left = (float*)std::malloc((size_t)fr * sizeof(float));
             float* right = (float*)std::malloc((size_t)fr * sizeof(float));
             if (!left || !right) {
@@ -3170,46 +3131,21 @@ CA_EXPORT int crispasr_audio_load_stereo(const char* path, float** out_left, flo
     CRISPASR_OPUS_DECODER_CONFIG(probe_cfg);
     ma_decoder probe;
     if (ma_decoder_init_file(path, &probe_cfg, &probe) != MA_SUCCESS) {
-#if defined(__APPLE__)
-        // AAC / M4A / ALAC / CAF … via AudioToolbox. Decode native (≤2 ch)
-        // interleaved, then split into the per-channel L/R outputs.
-        float* itl = nullptr;
-        int fr = 0, ch = 0;
-        if (crispasr_at_decode(path, 0, &itl, &fr, &ch) == 0) {
-            float* left = (float*)std::malloc((size_t)fr * sizeof(float));
-            float* right = (float*)std::malloc((size_t)fr * sizeof(float));
-            if (!left || !right) {
-                std::free(itl);
-                std::free(left);
-                std::free(right);
-                return -3;
-            }
-            if (ch >= 2) {
-                for (int i = 0; i < fr; ++i) {
-                    left[i] = itl[(size_t)i * 2];
-                    right[i] = itl[(size_t)i * 2 + 1];
-                }
-                *out_channels = 2;
-            } else {
-                std::memcpy(left, itl, (size_t)fr * sizeof(float));
-                std::memcpy(right, itl, (size_t)fr * sizeof(float));
-                *out_channels = 1;
-            }
-            std::free(itl);
-            *out_left = left;
-            *out_right = right;
-            *out_samples = fr;
-            if (out_sample_rate)
-                *out_sample_rate = kTargetSampleRate;
-            return 0;
-        }
-#endif
         // Helper: split interleaved fallback decode into L/R outputs.
         auto split_fallback = [&](int (*decode_fn)(const char*, int, float**, int*, int*)) -> int {
             float* itl = nullptr;
             int fr = 0, ch = 0;
-            if (decode_fn(path, 0, &itl, &fr, &ch) != 0)
+            const int rc = decode_fn(path, 0, &itl, &fr, &ch);
+            if (rc != 0)
+                return (rc == -3) ? -3 : -2;
+            if (!itl || fr <= 0 || ch <= 0) {
+                std::free(itl);
                 return -2;
+            }
+            if ((size_t)fr > SIZE_MAX / sizeof(float)) {
+                std::free(itl);
+                return -3;
+            }
             float* left = (float*)std::malloc((size_t)fr * sizeof(float));
             float* right = (float*)std::malloc((size_t)fr * sizeof(float));
             if (!left || !right) {
@@ -3237,27 +3173,51 @@ CA_EXPORT int crispasr_audio_load_stereo(const char* path, float** out_left, flo
                 *out_sample_rate = kTargetSampleRate;
             return 0;
         };
-        // Raw ADTS AAC-LC (.aac) via glint — cross-platform primary (see the
-        // mono loader). Non-ADTS returns -2 and falls through.
-        if (split_fallback(crispasr_adts_decode_glint) == 0)
-            return 0;
+#if defined(__APPLE__)
+        {
+            const int rc = split_fallback(crispasr_at_decode);
+            if (rc == 0 || rc == -3)
+                return rc;
+        }
+#endif
+        // Raw ADTS AAC-LC (.aac) via glint -- cross-platform primary.
+        {
+            const int rc = split_fallback(crispasr_adts_decode_glint);
+            if (rc == 0 || rc == -3)
+                return rc;
+        }
         // AU / .snd fallback
-        if (split_fallback(crispasr_au_decode) == 0)
-            return 0;
+        {
+            const int rc = split_fallback(crispasr_au_decode);
+            if (rc == 0 || rc == -3)
+                return rc;
+        }
 #if defined(CRISPASR_HAVE_AMR)
-        if (split_fallback(crispasr_amr_decode) == 0)
-            return 0;
+        {
+            const int rc = split_fallback(crispasr_amr_decode);
+            if (rc == 0 || rc == -3)
+                return rc;
+        }
 #endif
         // WebM/Matroska (glint Opus / stb_vorbis) — always available, no libopus.
-        if (split_fallback(crispasr_webm_decode) == 0)
-            return 0;
+        {
+            const int rc = split_fallback(crispasr_webm_decode);
+            if (rc == 0 || rc == -3)
+                return rc;
+        }
 #if !defined(__APPLE__) && !defined(__EMSCRIPTEN__)
-        if (split_fallback(crispasr_m4a_decode) == 0)
-            return 0;
+        {
+            const int rc = split_fallback(crispasr_m4a_decode);
+            if (rc == 0 || rc == -3)
+                return rc;
+        }
 #endif
 #if defined(CRISPASR_HAVE_MEDIA_NDK)
-        if (split_fallback(crispasr_ndk_decode) == 0)
-            return 0;
+        {
+            const int rc = split_fallback(crispasr_ndk_decode);
+            if (rc == 0 || rc == -3)
+                return rc;
+        }
 #endif
         return -2;
     }
@@ -3291,6 +3251,11 @@ CA_EXPORT int crispasr_audio_load_stereo(const char* path, float** out_left, flo
             // the grow branch unreachable once the ceiling is allocated.
             if (max_frames && new_cap > max_frames + (size_t)kChunkFrames)
                 new_cap = max_frames + (size_t)kChunkFrames;
+            if (new_cap > SIZE_MAX / ((size_t)decode_channels * sizeof(float))) {
+                std::free(buf);
+                ma_decoder_uninit(&decoder);
+                return -3;
+            }
             float* nb = (float*)std::realloc(buf, new_cap * (size_t)decode_channels * sizeof(float));
             if (!nb) {
                 if (buf)
@@ -3317,6 +3282,20 @@ CA_EXPORT int crispasr_audio_load_stereo(const char* path, float** out_left, flo
     }
     ma_decoder_uninit(&decoder);
 
+    if (used > (size_t)INT_MAX || used > SIZE_MAX / sizeof(float)) {
+        std::free(buf);
+        return -3;
+    }
+    if (used == 0) {
+        std::free(buf);
+        *out_left = nullptr;
+        *out_right = nullptr;
+        *out_samples = 0;
+        *out_channels = decode_channels;
+        if (out_sample_rate)
+            *out_sample_rate = kTargetSampleRate;
+        return 0;
+    }
     // Allocate per-channel output buffers.
     float* left = (float*)std::malloc(used * sizeof(float));
     float* right = (float*)std::malloc(used * sizeof(float));
