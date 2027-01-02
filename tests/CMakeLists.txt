@@ -4703,6 +4703,24 @@ catch_discover_tests(test-mel-band-gates
     PROPERTIES LABELS "unit;mel-band"
 )
 
+add_executable(test-mel-band-roformer-bounds
+    test-mel-band-roformer-bounds.cpp
+)
+target_include_directories(test-mel-band-roformer-bounds PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/include
+)
+target_link_libraries(test-mel-band-roformer-bounds PRIVATE
+    Catch2::Catch2WithMain
+    mel-band-roformer
+    ggml
+)
+catch_discover_tests(test-mel-band-roformer-bounds
+    TEST_SPEC "[mel-band]"
+    PROPERTIES LABELS "unit;mel-band"
+)
+
 # ─── test-mel-blas-parity — guards core_mel's cblas_sgemm projection against a
 # BLAS that returns the wrong answer (found on a host where find_package(BLAS)
 # picked threaded MKL alongside libgomp). Links crispasr-core so it exercises

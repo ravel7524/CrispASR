@@ -136,15 +136,39 @@ void hann_periodic(int N, std::vector<float>& w) {
 }
 
 // torch center=True reflect-pad by n_fft/2 on both ends (reflect excludes the
-// edge sample, matching numpy/torch 'reflect').
+// edge sample, matching numpy/torch 'reflect', periodic when pad >= n).
 void reflect_pad(const float* x, int n, int pad, std::vector<float>& out) {
-    out.resize((size_t)n + 2 * pad);
+    if (pad <= 0) {
+        if (n <= 0 || !x)
+            out.clear();
+        else
+            out.assign(x, x + n);
+        return;
+    }
+    if (n <= 0 || !x) {
+        out.assign((size_t)2 * (size_t)pad, 0.0f);
+        return;
+    }
+    if (n == 1) {
+        out.assign(1 + (size_t)2 * (size_t)pad, x[0]);
+        return;
+    }
+    out.resize((size_t)n + 2 * (size_t)pad);
+    const int64_t p = 2 * (int64_t)(n - 1);
+    auto fold = [n, p](int64_t k) -> int {
+        int64_t r = k % p;
+        if (r < 0)
+            r += p;
+        if (r >= n)
+            r = p - r;
+        return (int)r;
+    };
     for (int i = 0; i < pad; i++)
-        out[i] = x[pad - i]; // reflect: x[pad], x[pad-1], ... excludes x[0] mirror center
+        out[(size_t)i] = x[fold((int64_t)i - pad)];
     for (int i = 0; i < n; i++)
-        out[pad + i] = x[i];
+        out[(size_t)pad + (size_t)i] = x[i];
     for (int i = 0; i < pad; i++)
-        out[pad + n + i] = x[n - 2 - i];
+        out[(size_t)pad + (size_t)n + (size_t)i] = x[fold((int64_t)n + i)];
 }
 
 // Frame count for center=True: 1 + n_samples/hop (padded length n + n_fft,
@@ -1679,18 +1703,29 @@ bool run_forward(mel_band_roformer_context* ctx, const std::vector<std::vector<f
 // Whole-buffer forward (no segmentation). Public API entry point for callers
 // that already chunk themselves (e.g. per-request audio); mel_band_roformer_separate
 // is the segmented wrapper below.
+static inline int map_in_channel(int out_c, int in_channels) {
+    return out_c < in_channels ? out_c : in_channels - 1;
+}
+
+static void mix_pcm_slice(const float* pcm, int offset, int n_frames, int in_channels, int out_channels, float* dst) {
+    for (int i = 0; i < n_frames; i++) {
+        const size_t src_base = (size_t)(offset + i) * (size_t)in_channels;
+        const size_t dst_base = (size_t)i * (size_t)out_channels;
+        for (int c = 0; c < out_channels; c++)
+            dst[dst_base + (size_t)c] = pcm[src_base + (size_t)map_in_channel(c, in_channels)];
+    }
+}
+
 static mel_band_roformer_result* mel_band_roformer_separate_full(mel_band_roformer_context* ctx, const float* pcm,
                                                                  int n_samples, int in_channels) {
-    if (!ctx || !pcm || n_samples <= 0)
+    if (!ctx || !pcm || n_samples <= 0 || in_channels <= 0 || ctx->hp.audio_channels <= 0)
         return nullptr;
     const int channels = ctx->hp.audio_channels;
     // De-interleave input, up/down-mixing to the model's channel count.
     std::vector<std::vector<float>> chan(channels, std::vector<float>(n_samples, 0.0f));
     for (int i = 0; i < n_samples; i++)
-        for (int s = 0; s < channels; s++) {
-            int src = (in_channels <= 0) ? 0 : (s < in_channels ? s : in_channels - 1);
-            chan[s][i] = pcm[(size_t)i * (in_channels > 0 ? in_channels : 1) + src];
-        }
+        for (int s = 0; s < channels; s++)
+            chan[s][i] = pcm[(size_t)i * (size_t)in_channels + (size_t)map_in_channel(s, in_channels)];
 
     std::vector<float> vocals; // interleaved
     if (!run_forward(ctx, chan, n_samples, vocals))
@@ -1738,7 +1773,7 @@ static mel_band_roformer_result* mel_band_roformer_separate_full(mel_band_roform
 // forces the old behaviour everywhere for A/B.
 mel_band_roformer_result* mel_band_roformer_separate(mel_band_roformer_context* ctx, const float* pcm, int n_samples,
                                                      int in_channels) {
-    if (!ctx || !pcm || n_samples <= 0)
+    if (!ctx || !pcm || n_samples <= 0 || in_channels <= 0 || ctx->hp.audio_channels <= 0)
         return nullptr;
     const int channels = ctx->hp.audio_channels;
 
@@ -1789,10 +1824,8 @@ mel_band_roformer_result* mel_band_roformer_separate(mel_band_roformer_context* 
 
     for (int off = 0; off < n_samples; off += stride) {
         const int valid = std::min(seg_len, n_samples - off);
-        // Build the (already channel-interleaved) segment: zero-pad tail.
-        for (int i = 0; i < valid; i++)
-            for (int c = 0; c < channels; c++)
-                pcm_seg[(size_t)i * channels + c] = pcm[(size_t)(off + i) * channels + c];
+        // Build the model-channel interleaved segment (up/down-mixing as needed): zero-pad tail.
+        mix_pcm_slice(pcm, off, valid, in_channels, channels, pcm_seg.data());
         for (size_t i = (size_t)valid * channels; i < pcm_seg.size(); i++)
             pcm_seg[i] = 0.0f;
 
@@ -1826,11 +1859,7 @@ mel_band_roformer_result* mel_band_roformer_separate(mel_band_roformer_context* 
     fprintf(stderr, "mel_band_roformer: segmented %d samples into %d chunks of %d (stride %d, overlap %.0f%%)\n",
             n_samples, (n_samples + stride - 1) / stride, seg_len, stride, 100.0f * overlap);
     std::vector<float> orig_mix((size_t)n_samples * channels);
-    for (int i = 0; i < n_samples; i++)
-        for (int c = 0; c < channels; c++) {
-            int src = (in_channels <= 0) ? 0 : (c < in_channels ? c : in_channels - 1);
-            orig_mix[(size_t)i * channels + c] = pcm[(size_t)i * (in_channels > 0 ? in_channels : 1) + src];
-        }
+    mix_pcm_slice(pcm, 0, n_samples, in_channels, channels, orig_mix.data());
     auto* r = (mel_band_roformer_result*)calloc(1, sizeof(mel_band_roformer_result));
     r->n_sources = n_sources;
     r->n_channels = channels;
@@ -2351,5 +2380,8 @@ int mel_band_roformer_diff(const char* model_gguf, const char* ref_gguf, const c
 namespace mel_band_roformer_test {
 void test_rope_head(float* qh, int T, int dim_head) {
     rope_heads(qh, 1, T, dim_head);
+}
+void test_reflect_pad(const float* x, int n, int pad, std::vector<float>& out) {
+    reflect_pad(x, n, pad, out);
 }
 } // namespace mel_band_roformer_test
